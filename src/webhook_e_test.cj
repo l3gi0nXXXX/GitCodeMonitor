@@ -1495,6 +1495,121 @@ public class GitCodeWebhookETest {
     }
 
     @TestCase
+    public func ifM3IgnoredContentWebhookStopsBeforeAcceptedContextAndMaintainerWork(): Unit {
+        // IF-M3-P-001
+        let dir = tempDir("gcm-if-m3-p001")
+        let config = enabledConfig(dir.join("queue").toString())
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("if-m3-p001", "main", "Note Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), issue4NotePayload(commentId: "9101", note: "start merge").toArray()).ok, true)
+        let sender = FakeHttpSender()
+        sender.enqueue(HttpResponseSpec(200, body: "{\"iid\":4,\"title\":\"should not fetch\"}"))
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(sender))
+        let state = MonitorState()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, eventWriter: Some<GcmPluginStdioWriter>(writer))
+
+        @Expect(result.processed, 1)
+        @Expect(result.duplicates, 0)
+        @Expect(sink.lines.size, 0)
+        @Expect(sender.requests.size, 0)
+        @Expect(runtime.maintainerContextStore.toSafeJson(), "[]")
+        @Expect(auditContains(state, "ignored", reason: "ignored_content_exact"), true)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func ifM3ExplicitIgnoredContentExactReplacesDefaultAndLetsStartMergeThrough(): Unit {
+        // IF-M3-N-001
+        let dir = tempDir("gcm-if-m3-n001")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.eventFilter.ignoredContent.exact = ["start build"]
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("if-m3-n001", "main", "Note Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), issue4NotePayload(commentId: "9102", note: "start merge").toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, eventWriter: Some<GcmPluginStdioWriter>(writer))
+
+        @Expect(result.processed, 1)
+        @Expect(sink.lines.size, 1)
+        @Expect(decodeServiceFrame(sink.lines[0]).frame.capabilityId, "gitcode.event.accepted")
+        @Expect(auditContains(state, "ignored", reason: "ignored_content_exact"), false)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func ifM3RecordOnlyPrecedesIgnoredContent(): Unit {
+        // IF-M3-B-001
+        let dir = tempDir("gcm-if-m3-b001")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.authorPolicy.commentAuthorRule.ids = ["856442"]
+        config.eventFilter.ignoredContent.exact = ["start merge"]
+
+        let (state, sink, result) = processOnePayload(config, issue4NotePayload(commentId: "9103", note: "start merge"), "Note Hook")
+
+        @Expect(result.processed, 1)
+        @Expect(sink.lines.size, 0)
+        @Expect(auditContains(state, "record_only", reason: "record_only_comment_author_id"), true)
+        @Expect(auditContains(state, "ignored", reason: "ignored_content_exact"), false)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func ifM3DefaultIgnoredContentHandlesTrimmedStartBuildAndStartMerge(): Unit {
+        // IF-M3-B-002
+        let buildDir = tempDir("gcm-if-m3-b002-build")
+        let buildConfig = enabledConfig(buildDir.join("queue").toString())
+        let (buildState, buildSink, _) = processOnePayload(buildConfig, issue4NotePayload(commentId: "9104", note: "  start build  "), "Note Hook")
+        @Expect(buildSink.lines.size, 0)
+        @Expect(auditContains(buildState, "ignored", reason: "start_build"), true)
+        try { remove(buildDir, recursive: true) } catch (_: Exception) { () }
+
+        let mergeDir = tempDir("gcm-if-m3-b002-merge")
+        let mergeConfig = enabledConfig(mergeDir.join("queue").toString())
+        let (mergeState, mergeSink, _) = processOnePayload(mergeConfig, issue4NotePayload(commentId: "9105", note: "  start merge  "), "Note Hook")
+        @Expect(mergeSink.lines.size, 0)
+        @Expect(auditContains(mergeState, "ignored", reason: "ignored_content_exact"), true)
+        try { remove(mergeDir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func ifM4IgnoredContentDiagnosticsAreCountedAndExposed(): Unit {
+        // IF-M4-U-001, IF-M4-B-001, IF-M4-P-001, IF-M4-N-001
+        let state = MonitorState()
+        state.addAudit(AuditRecord("if-m4-build", status: "ignored", reason: "start_build"))
+        state.addAudit(AuditRecord("if-m4-merge", status: "ignored", reason: "ignored_content_exact"))
+        state.addAudit(AuditRecord("if-m4-cangjiepl", status: "ignored", reason: "CangjiePL"))
+        state.addAudit(AuditRecord("if-m4-self", status: "self_echo_ignored", reason: "self_echo_body_hash"))
+        state.addAudit(AuditRecord("if-m4-record", status: "record_only", reason: "record_only_comment_author_id"))
+        let diagnostics = webhookDiagnosticCounters(state)
+        @Expect(diagnostics.ignoredContentCount, 2)
+
+        let dir = tempDir("gcm-if-m4")
+        let config = enabledConfig(dir.join("queue").toString())
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let payload = webhookStatusPayload(config, queue, state: Some<MonitorState>(state))
+        @Expect(payload.contains("\"ignoredContentCount\":2"), true)
+        @Expect(payload.contains("\"ignoredContent\":2"), true)
+        @Expect(payload.contains("\"writebackPostedCount\":0"), true)
+        @Expect(payload.contains("\"maintainerMentionSkippedCount\":0"), true)
+        @Expect(payload.contains("\"mentionDegradedCount\":0"), true)
+        @Expect(payload.contains("\"adapterDegradedCount\":0"), true)
+        @Expect(payload.contains("ignoredContent=2"), true)
+
+        let emptyPayload = webhookStatusPayload(config, queue)
+        @Expect(emptyPayload.contains("\"ignoredContentCount\":0"), true)
+        @Expect(emptyPayload.contains("\"ignoredContent\":0"), true)
+
+        let status = handleGcmStatusCapability("{}", GcmRuntime(config, state: state))
+        @Expect(status.summary.contains("ignoredContent=2"), true)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
     public func reviewIdentityExtractsEmailsClassifiesCorporateAndDegrades(): Unit {
         // T-IDENTITY-001, T-IDENTITY-002, T-IDENTITY-003, T-IDENTITY-004, T-IDENTITY-005, T-IDENTITY-006, T-IDENTITY-007, T-IDENTITY-008, T-IDENTITY-010
         let corporate = JsonValue.fromStr(reviewFactsIssuePayload(email: "A@HUAWEI.COM")).asObject()

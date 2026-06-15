@@ -54,7 +54,39 @@ public class GitCodeMonitorCoreTest {
         @Expect(configSummary(config).contains("recordOnlyEnabled=true"), true)
         @Expect(configSummary(config).contains("recordOnlyDomainCount=0"), true)
         @Expect(configSummary(config).contains("recordOnlyEffective=false"), true)
+        @Expect(config.eventFilter.ignoredContent.enabled, true)
+        @Expect(config.eventFilter.ignoredContent.exact.size, 2)
+        @Expect(config.eventFilter.ignoredContent.exact[0], "start build")
+        @Expect(config.eventFilter.ignoredContent.exact[1], "start merge")
+        @Expect(configSummary(config).contains("ignoredContentEnabled=true"), true)
+        @Expect(configSummary(config).contains("ignoredContentExactCount=2"), true)
+        @Expect(configSummary(config).contains("ignoredContentEffective=true"), true)
         @Expect(validateConfig(config), "ok")
+    }
+
+    @TestCase
+    public func ignoredContentConfigParsesReplacesDefaultAndValidatesOffline(): Unit {
+        let configured = loadConfigJsonForTest("offline-if-m1-configured", "{" +
+            "\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"exact\":[\" start merge \",\" custom ignore \",\"start merge\"]}}}" +
+        "}")
+        @Expect(configured.eventFilter.ignoredContent.exact.size, 2)
+        @Expect(configured.eventFilter.ignoredContent.exact[0], "start merge")
+        @Expect(configured.eventFilter.ignoredContent.exact[1], "custom ignore")
+        @Expect(configured.eventFilter.ignoredContent.exact.contains("start build"), false)
+        @Expect(validateConfig(configured), "ok")
+
+        let empty = loadConfigJsonForTest("offline-if-m1-empty", "{\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"exact\":[]}}}}")
+        @Expect(empty.eventFilter.ignoredContent.exact.size, 0)
+        @Expect(ignoredContentFilterEffective(empty.eventFilter.ignoredContent), false)
+
+        let disabled = loadConfigJsonForTest("offline-if-m1-disabled", "{\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"enabled\":false,\"exact\":[\"start merge\"]}}}}")
+        @Expect(disabled.eventFilter.ignoredContent.enabled, false)
+        @Expect(disabled.eventFilter.ignoredContent.exact.size, 1)
+        @Expect(configSummary(disabled).contains("ignoredContentEffective=false"), true)
+
+        let longExact = String(Array<Rune>(129, repeat: r'x'))
+        let tooLong = loadConfigJsonForTest("offline-if-m1-too-long", "{\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"exact\":[\"${longExact}\"]}}}}")
+        @Expect(validateConfig(tooLong), "eventFilter ignored_content_exact_too_long")
     }
 
     @TestCase
@@ -170,12 +202,24 @@ public class GitCodeMonitorCoreTest {
     public func filtersIgnoreCangjiePlStartBuildAndSelfMarker(): Unit {
         let byActor = GitCodeEvent("a", "cangjie", "compiler", "issue", "1", "CangjiePL", "https://gitcode.com/CangjiePL", "", "hello")
         let build = GitCodeEvent("b", "cangjie", "compiler", "issue", "1", "alice", "", "", "  start build  ")
+        let merge = GitCodeEvent("m", "cangjie", "compiler", "issue", "1", "alice", "", "", "start merge")
         let self = GitCodeEvent("c", "cangjie", "compiler", "issue", "1", "bot", "", "", "reply\n${SELF_MARKER}")
         let normal = GitCodeEvent("d", "cangjie", "compiler", "issue", "1", "alice", "", "", "start build please")
+        let mergeNormal = GitCodeEvent("e", "cangjie", "compiler", "issue", "1", "alice", "", "", "start merge please")
         @Expect(filterEvent(byActor).reason, "CangjiePL")
         @Expect(filterEvent(build).reason, "start_build")
+        @Expect(filterEvent(merge).reason, "ignored_content_exact")
         @Expect(filterEvent(self).reason, "self_marker")
         @Expect(filterEvent(normal).ignored, false)
+        @Expect(filterEvent(mergeNormal).ignored, false)
+
+        let configured = defaultConfig()
+        configured.eventFilter.ignoredContent.exact = ["start merge"]
+        @Expect(filterEventWithConfig(configured, GitCodeEvent("trim", "cangjie", "compiler", "issue", "1", "alice", "", "", "  start merge  ")).ignored, true)
+        @Expect(filterEventWithConfig(configured, GitCodeEvent("case", "cangjie", "compiler", "issue", "1", "alice", "", "", "Start Merge")).ignored, false)
+        configured.eventFilter.ignoredContent.enabled = false
+        @Expect(filterEventWithConfig(configured, merge).ignored, false)
+        @Expect(filterEventWithConfig(configured, byActor).reason, "CangjiePL")
     }
 
     @TestCase

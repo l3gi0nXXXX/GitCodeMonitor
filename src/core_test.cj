@@ -105,6 +105,90 @@ public class GitCodeMonitorCoreServicePluginOnlyTest {
     }
 
     @TestCase
+    public func ifM1IgnoredContentConfigDefaultsParseValidateAndSummarize(): Unit {
+        // IF-M1-U-001, IF-M1-U-002, IF-M1-B-001, IF-M1-P-001, IF-M1-N-001
+        let defaults = defaultConfig()
+        @Expect(defaults.eventFilter.ignoredContent.enabled, true)
+        @Expect(defaults.eventFilter.ignoredContent.exact.size, 2)
+        @Expect(defaults.eventFilter.ignoredContent.exact[0], "start build")
+        @Expect(defaults.eventFilter.ignoredContent.exact[1], "start merge")
+        @Expect(ignoredContentFilterEffective(defaults.eventFilter.ignoredContent), true)
+
+        let configured = loadConfigJsonForTest("gcm-if-m1-configured", "{" +
+            "\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"exact\":[\" start merge \",\" custom ignore \",\"start merge\"]}}}" +
+        "}")
+        @Expect(configured.eventFilter.ignoredContent.enabled, true)
+        @Expect(configured.eventFilter.ignoredContent.exact.size, 2)
+        @Expect(configured.eventFilter.ignoredContent.exact[0], "start merge")
+        @Expect(configured.eventFilter.ignoredContent.exact[1], "custom ignore")
+        @Expect(configured.eventFilter.ignoredContent.exact.contains("start build"), false)
+        @Expect(validateConfig(configured), "ok")
+
+        let empty = loadConfigJsonForTest("gcm-if-m1-empty", "{\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"exact\":[]}}}}")
+        @Expect(empty.eventFilter.ignoredContent.exact.size, 0)
+        @Expect(ignoredContentFilterEffective(empty.eventFilter.ignoredContent), false)
+        @Expect(validateConfig(empty), "ok")
+
+        let disabled = loadConfigJsonForTest("gcm-if-m1-disabled", "{\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"enabled\":false,\"exact\":[\"start merge\"]}}}}")
+        @Expect(disabled.eventFilter.ignoredContent.enabled, false)
+        @Expect(disabled.eventFilter.ignoredContent.exact.size, 1)
+        @Expect(ignoredContentFilterEffective(disabled.eventFilter.ignoredContent), false)
+        let summary = configSummary(disabled)
+        @Expect(summary.contains("maintainerEmail="), true)
+        @Expect(summary.contains("ignoredContentEnabled=false"), true)
+        @Expect(summary.contains("ignoredContentExactCount=1"), true)
+        @Expect(summary.contains("ignoredContentEffective=false"), true)
+
+        let longExact = String(Array<Rune>(129, repeat: r'x'))
+        let tooLong = loadConfigJsonForTest("gcm-if-m1-too-long", "{\"gitcode\":{\"eventFilter\":{\"ignoredContent\":{\"exact\":[\"${longExact}\"]}}}}")
+        @Expect(validateConfig(tooLong), "eventFilter ignored_content_exact_too_long")
+    }
+
+    @TestCase
+    public func ifM2IgnoredContentFilteringIsConfigAwareExactAndCaseSensitive(): Unit {
+        // IF-M2-U-001, IF-M2-U-002, IF-M2-B-001, IF-M2-P-001, IF-M2-N-001
+        let build = GitCodeEvent("if-m2-build", "cangjie", "compiler", "issue", "1", "alice", "", "", "  start build  ")
+        let merge = GitCodeEvent("if-m2-merge", "cangjie", "compiler", "issue", "1", "alice", "", "", "start merge")
+        @Expect(filterEvent(build).ignored, true)
+        @Expect(filterEvent(build).reason, "start_build")
+        @Expect(filterEvent(merge).ignored, true)
+        @Expect(filterEvent(merge).reason, "ignored_content_exact")
+
+        let configured = defaultConfig()
+        configured.eventFilter.ignoredContent.exact = ["start merge"]
+        let configuredMerge = filterEventWithConfig(configured, merge)
+        @Expect(configuredMerge.ignored, true)
+        @Expect(configuredMerge.reason, "ignored_content_exact")
+        @Expect(filterEventWithConfig(configured, GitCodeEvent("if-m2-trim", "cangjie", "compiler", "issue", "1", "alice", "", "", "  start merge  ")).ignored, true)
+
+        configured.eventFilter.ignoredContent.enabled = false
+        @Expect(filterEventWithConfig(configured, merge).ignored, false)
+        @Expect(filterEventWithConfig(configured, merge).reason, "accepted")
+        @Expect(filterEventWithConfig(configured, GitCodeEvent("if-m2-actor", "cangjie", "compiler", "issue", "1", "CangjiePL", "", "", "start merge")).reason, "CangjiePL")
+
+        let exactOnly = defaultConfig()
+        exactOnly.eventFilter.ignoredContent.exact = ["start merge"]
+        @Expect(filterEventWithConfig(exactOnly, GitCodeEvent("if-m2-case", "cangjie", "compiler", "issue", "1", "alice", "", "", "Start Merge")).ignored, false)
+        @Expect(filterEventWithConfig(exactOnly, GitCodeEvent("if-m2-substring", "cangjie", "compiler", "issue", "1", "alice", "", "", "start merge please")).ignored, false)
+    }
+
+    @TestCase
+    public func ifM3ProcessRuntimeEventUsesIgnoredContentConfig(): Unit {
+        // IF-M3-U-001
+        let config = defaultConfig()
+        let state = MonitorState()
+        let event = GitCodeEvent("if-m3-runtime", "cangjie", "compiler", "issue", "1", "alice", "", "", "start merge")
+
+        let result = processRuntimeEvent(config, state, event, baselineMode: false)
+
+        @Expect(result.filteredEvents, 1)
+        @Expect(result.newEvents, 0)
+        @Expect(state.audit.size, 1)
+        @Expect(state.audit[0].status, "ignored")
+        @Expect(state.audit[0].reason, "ignored_content_exact")
+    }
+
+    @TestCase
     public func legacyRepoAllowlistDoesNotAuthorizeWritebackScope(): Unit {
         // T-PLUGIN-ONLY-005, T-SUITE-004
         let config = defaultConfig()

@@ -45,6 +45,27 @@ public class WritebackScopeConfig {
     }
 }
 
+public class IgnoredContentFilterConfig {
+    public var enabled: Bool
+    public var exact: Array<String>
+
+    public init(
+        enabled!: Bool = true,
+        exact!: Array<String> = ["start build", "start merge"]
+    ) {
+        this.enabled = enabled
+        this.exact = exact
+    }
+}
+
+public class EventFilterConfig {
+    public var ignoredContent: IgnoredContentFilterConfig
+
+    public init(ignoredContent!: IgnoredContentFilterConfig = IgnoredContentFilterConfig()) {
+        this.ignoredContent = ignoredContent
+    }
+}
+
 public class MonitorConfig {
     public var orgs: Array<String>
     public var fullScanIntervalMinutes: Int64
@@ -69,6 +90,7 @@ public class MonitorConfig {
     public var mcpServiceToken: String
     public var statePath: String
     public var authorPolicy: AuthorPolicyConfig
+    public var eventFilter: EventFilterConfig
     public var notifyNetworkEnabled: Bool
     public var feishuWebhook: String
     public var telegramBotToken: String
@@ -98,6 +120,7 @@ public class MonitorConfig {
         this.mcpServiceToken = ""
         this.statePath = "data/gitcodemonitor-state.json"
         this.authorPolicy = AuthorPolicyConfig()
+        this.eventFilter = EventFilterConfig()
         this.notifyNetworkEnabled = false
         this.feishuWebhook = ""
         this.telegramBotToken = ""
@@ -149,10 +172,23 @@ public func validateConfig(config: MonitorConfig): String {
     if (authorPolicyValidation != "ok") {
         return "authorPolicy ${authorPolicyValidation}"
     }
+    let eventFilterValidation = validateEventFilterConfig(config.eventFilter)
+    if (eventFilterValidation != "ok") {
+        return "eventFilter ${eventFilterValidation}"
+    }
     if (!config.notifyNetworkEnabled && (!config.feishuWebhook.isEmpty() || !config.telegramBotToken.isEmpty())) {
         return "ok"
     }
     return "ok"
+}
+
+public func validateEventFilterConfig(filter: EventFilterConfig): String {
+    for (exact in filter.ignoredContent.exact) {
+        if (exact.trimAscii().toRuneArray().size > 128) {
+            return "ignored_content_exact_too_long"
+        }
+    }
+    "ok"
 }
 
 public func validateWritebackScopeConfig(scope: WritebackScopeConfig, legacyRepos: Array<String>): Array<String> {
@@ -204,7 +240,14 @@ public func configSummary(config: MonitorConfig): String {
         "recordOnlyEnabled=${config.authorPolicy.recordOnlyEnabled}\n" +
         "recordOnlyDomainCount=${config.authorPolicy.recordOnlyEmailDomains.size}\n" +
         "recordOnlyEffective=${authorPolicyRecordOnlyEffective(config.authorPolicy)}\n" +
+        "ignoredContentEnabled=${config.eventFilter.ignoredContent.enabled}\n" +
+        "ignoredContentExactCount=${config.eventFilter.ignoredContent.exact.size}\n" +
+        "ignoredContentEffective=${ignoredContentFilterEffective(config.eventFilter.ignoredContent)}\n" +
         "statePath=${config.statePath}"
+}
+
+public func ignoredContentFilterEffective(filter: IgnoredContentFilterConfig): Bool {
+    filter.enabled && filter.exact.size > 0
 }
 
 public func authorPolicyRecordOnlyEffective(policy: AuthorPolicyConfig): Bool {
@@ -247,19 +290,39 @@ public class FilterDecision {
     }
 }
 
-public func filterEvent(event: GitCodeEvent): FilterDecision {
+func ignoredContentReasonForExact(value: String): String {
+    if (value.trimAscii() == "start build") { "start_build" } else { "ignored_content_exact" }
+}
+
+func filterIgnoredContent(filter: IgnoredContentFilterConfig, event: GitCodeEvent): FilterDecision {
+    if (!ignoredContentFilterEffective(filter)) {
+        return FilterDecision(false, "accepted")
+    }
+    let content = event.content.trimAscii()
+    for (exact in filter.exact) {
+        if (content == exact.trimAscii()) {
+            return FilterDecision(true, ignoredContentReasonForExact(exact))
+        }
+    }
+    FilterDecision(false, "accepted")
+}
+
+public func filterEventWithConfig(config: MonitorConfig, event: GitCodeEvent): FilterDecision {
     let actor = event.actor.trimAscii().toAsciiLower()
     let actorUrl = event.actorUrl.trimAscii().toAsciiLower()
     if (actor == "cangjiepl" || actorUrl == "https://gitcode.com/cangjiepl" || actorUrl == "https://gitcode.com/cangjiepl/") {
         return FilterDecision(true, "CangjiePL")
     }
-    if (event.content.trimAscii() == "start build") {
-        return FilterDecision(true, "start_build")
-    }
+    let ignoredContent = filterIgnoredContent(config.eventFilter.ignoredContent, event)
+    if (ignoredContent.ignored) { return ignoredContent }
     if (event.content.contains(SELF_MARKER)) {
         return FilterDecision(true, "self_marker")
     }
     return FilterDecision(false, "accepted")
+}
+
+public func filterEvent(event: GitCodeEvent): FilterDecision {
+    filterEventWithConfig(defaultConfig(), event)
 }
 
 public func containsSecret(text: String): Bool {
@@ -1570,7 +1633,7 @@ public class WriteDecision {
 public func writebackGate(config: MonitorConfig, state: MonitorState, event: GitCodeEvent, mcp: McpResult): WriteDecision {
     let scopeDecision = evaluateWritebackScope(config, "${event.org}/${event.repo}")
     if (!scopeDecision.allowed) { return WriteDecision(false, scopeDecision.reason) }
-    if (filterEvent(event).ignored) { return WriteDecision(false, "filtered_event") }
+    if (filterEventWithConfig(config, event).ignored) { return WriteDecision(false, "filtered_event") }
     if (!mcp.ok || !mcp.approved || mcp.needsHumanReview) { return WriteDecision(false, "safety_rejected") }
     if (state.hasReply(event.id)) { return WriteDecision(false, "duplicate") }
     if (event.content.contains(SELF_MARKER)) { return WriteDecision(false, "self_marker") }
@@ -1808,7 +1871,7 @@ public func scanOnce(config: MonitorConfig, transport: FakeGitCodeTransport, sta
         var baselineSeededForRepo: Int64 = 0
         for (event in transport.scanRepo(repo)) {
             result.checkedItems++
-            let filter = filterEvent(event)
+            let filter = filterEventWithConfig(config, event)
             if (filter.ignored) {
                 result.ignored++
                 result.filteredEvents++
@@ -1877,7 +1940,7 @@ public func scanOnce(config: MonitorConfig, transport: FakeGitCodeTransport, sta
 }
 
 func processRuntimeEvent(config: MonitorConfig, state: MonitorState, event: GitCodeEvent, feishu: HttpNotifier, telegram: HttpNotifier, mcp: McpHttpClient, writer: GitCodeCommentWriter, baselineMode!: Bool = false): ScanResult {
-    let filter = filterEvent(event)
+    let filter = filterEventWithConfig(config, event)
     if (filter.ignored) {
         state.addAudit(AuditRecord(event.id, status: "ignored", reason: filter.reason))
         let result = ScanResult(0, 1, 0, 0, 0, filteredEvents: 1, writeMode: scanWriteMode(config))
@@ -2132,6 +2195,40 @@ func applyGitCodeSection(config: MonitorConfig, obj: JsonObject): Unit {
         case Some(v) => try { applyAuthorPolicySection(config, v.asObject()) } catch (_: Exception) { () }
         case None => ()
     }
+    match (obj.get("eventFilter")) {
+        case Some(v) => try { applyEventFilterSection(config, v.asObject()) } catch (_: Exception) { () }
+        case None => ()
+    }
+}
+
+func applyEventFilterSection(config: MonitorConfig, obj: JsonObject): Unit {
+    match (obj.get("ignoredContent")) {
+        case Some(v) => try { applyIgnoredContentFilterSection(config, v.asObject()) } catch (_: Exception) { () }
+        case None => ()
+    }
+}
+
+func applyIgnoredContentFilterSection(config: MonitorConfig, obj: JsonObject): Unit {
+    config.eventFilter.ignoredContent.enabled = firstJsonBool(obj, ["enabled"], config.eventFilter.ignoredContent.enabled)
+    match (obj.get("exact")) {
+        case Some(v) => config.eventFilter.ignoredContent.exact = normalizeIgnoredContentExactArray(v)
+        case None => ()
+    }
+}
+
+func normalizeIgnoredContentExactArray(value: JsonValue): Array<String> {
+    let out = ArrayList<String>()
+    try {
+        for (item in value.asArray().getItems()) {
+            let text = jsonValueToString(item).trimAscii()
+            if (!text.isEmpty() && !out.contains(text)) { out.add(text) }
+        }
+        return out.toArray()
+    } catch (_: Exception) {
+        let text = jsonValueToString(value).trimAscii()
+        if (!text.isEmpty()) { out.add(text) }
+    }
+    out.toArray()
 }
 
 func applyAuthorPolicySection(config: MonitorConfig, obj: JsonObject): Unit {
