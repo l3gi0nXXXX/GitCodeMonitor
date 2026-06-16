@@ -83,7 +83,8 @@ public func processWebhookBatch(
     queue: WebhookQueue,
     nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds(),
     maxItems!: Int64 = 20,
-    eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>
+    eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>,
+    ckbEventSinkSender!: ?HttpSender = None<HttpSender>
 ): WebhookBatchResult {
     if (!config.webhook.processor.enabled) {
         return WebhookBatchResult(true, "processor_disabled")
@@ -121,6 +122,42 @@ public func processWebhookBatch(
             let _ = queue.markDeadLetter(delivery.deliveryId, parsed.errorKind)
             dead++
             continue
+        }
+        match (parsed.repositoryChanged) {
+            case Some(repositoryChanged) =>
+                let event = repositoryChangedWithDeliveryId(repositoryChanged, delivery.deliveryId)
+                let detected = AuditRecord(event.eventId, status: "repository_changed_detected", reason: event.reason)
+                detected.requestId = sanitizeDeliveryIdForPath(delivery.deliveryId)
+                state.addAudit(detected)
+                if (!config.ckbEventSink.enabled) {
+                    let audit = ckbEventSinkAudit(event, "disabled", CkbEventSinkSendResult(true, "disabled"))
+                    state.addAudit(audit)
+                    let _ = queue.markProcessed(delivery.deliveryId, event.eventId)
+                    processed++
+                    continue
+                }
+                let sent = sendRepositoryChangedEvent(config.ckbEventSink, event, sender: ckbEventSinkSender)
+                let auditStatus = if (sent.ok) {
+                    sent.status
+                } else if (sent.status == "transient_failure") {
+                    "retryable_failed"
+                } else {
+                    "send_failed"
+                }
+                state.addAudit(ckbEventSinkAudit(event, auditStatus, sent))
+                if (sent.ok) {
+                    state.markSeen(event.eventId)
+                    let _ = queue.markProcessed(delivery.deliveryId, event.eventId)
+                    processed++
+                } else if (sent.status == "transient_failure" && config.ckbEventSink.retryTransient) {
+                    let _ = queue.markRetry(delivery.deliveryId, "ckb_event_sink_transient", nowMs + 60000)
+                    retried++
+                } else {
+                    let _ = queue.markDeadLetter(delivery.deliveryId, if (sent.errorCode.isEmpty()) { "ckb_event_sink_permanent" } else { sent.errorCode })
+                    dead++
+                }
+                continue
+            case None => ()
         }
         if (parsed.ignored) {
             state.addAudit(AuditRecord(delivery.deliveryId, status: "webhook_ignored", reason: parsed.ignoreReason))
@@ -213,6 +250,42 @@ public func processWebhookBatch(
         stateSaveBytes: saved.bytes,
         diagnostic: saved.diagnostic
     )
+}
+
+func repositoryChangedWithDeliveryId(event: GitCodeRepositoryChangedEvent, deliveryId: String): GitCodeRepositoryChangedEvent {
+    if (!event.deliveryId.trimAscii().isEmpty() || deliveryId.trimAscii().isEmpty()) { return event }
+    GitCodeRepositoryChangedEvent(
+        event.contractVersion,
+        event.eventId,
+        sanitizeDeliveryIdForPath(deliveryId),
+        event.repo,
+        event.provider,
+        event.eventType,
+        event.action,
+        event.state,
+        event.prNumber,
+        event.sourceBranch,
+        event.targetBranch,
+        event.targetRef,
+        event.mergeCommitSha,
+        event.changedFiles,
+        event.changedFilesTruncated,
+        event.changedFilesUnavailable,
+        event.url,
+        event.reason
+    )
+}
+
+func ckbEventSinkAudit(event: GitCodeRepositoryChangedEvent, status: String, result: CkbEventSinkSendResult): AuditRecord {
+    let audit = AuditRecord(event.eventId, status: "ckb_event_sink", reason: status)
+    audit.ckbEventStatus = status
+    audit.ckbEventRequestId = result.requestId
+    audit.ckbEventDedupeKey = result.dedupeKey
+    audit.ckbEventErrorCode = result.errorCode
+    audit.requestId = result.requestId
+    audit.writeDecision = "ckb_event_sink"
+    audit.deliveryStatus = status
+    audit
 }
 
 public func replayWebhookDelivery(queue: WebhookQueue, deliveryId: String): WebhookQueueResult {

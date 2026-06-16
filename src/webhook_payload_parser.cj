@@ -1,5 +1,6 @@
 package gitcodemonitor
 
+import std.collection.ArrayList
 import stdx.encoding.json.{JsonObject, JsonValue}
 
 public class GitCodeWebhookEnvelope {
@@ -79,18 +80,90 @@ public class GitCodeWebhookParseResult {
     public let ok: Bool
     public let event: GitCodeEvent
     public let envelope: ?GitCodeWebhookEnvelope
+    public let repositoryChanged: ?GitCodeRepositoryChangedEvent
     public let ignored: Bool
     public let ignoreReason: String
     public let errorKind: String
     public let diagnostic: String
-    public init(ok: Bool, event!: GitCodeEvent = GitCodeEvent("", "", "", "", "", "", "", "", ""), envelope!: ?GitCodeWebhookEnvelope = None<GitCodeWebhookEnvelope>, ignored!: Bool = false, ignoreReason!: String = "", errorKind!: String = "", diagnostic!: String = "") {
+    public init(
+        ok: Bool,
+        event!: GitCodeEvent = GitCodeEvent("", "", "", "", "", "", "", "", ""),
+        envelope!: ?GitCodeWebhookEnvelope = None<GitCodeWebhookEnvelope>,
+        repositoryChanged!: ?GitCodeRepositoryChangedEvent = None<GitCodeRepositoryChangedEvent>,
+        ignored!: Bool = false,
+        ignoreReason!: String = "",
+        errorKind!: String = "",
+        diagnostic!: String = ""
+    ) {
         this.ok = ok
         this.event = event
         this.envelope = envelope
+        this.repositoryChanged = repositoryChanged
         this.ignored = ignored
         this.ignoreReason = ignoreReason
         this.errorKind = errorKind
         this.diagnostic = diagnostic
+    }
+}
+
+public class GitCodeRepositoryChangedEvent {
+    public let contractVersion: String
+    public let eventId: String
+    public let deliveryId: String
+    public let repo: String
+    public let provider: String
+    public let eventType: String
+    public let action: String
+    public let state: String
+    public let prNumber: String
+    public let sourceBranch: String
+    public let targetBranch: String
+    public let targetRef: String
+    public let mergeCommitSha: String
+    public let changedFiles: Array<String>
+    public let changedFilesTruncated: Bool
+    public let changedFilesUnavailable: Bool
+    public let url: String
+    public let reason: String
+
+    public init(
+        contractVersion: String,
+        eventId: String,
+        deliveryId: String,
+        repo: String,
+        provider: String,
+        eventType: String,
+        action: String,
+        state: String,
+        prNumber: String,
+        sourceBranch: String,
+        targetBranch: String,
+        targetRef: String,
+        mergeCommitSha: String,
+        changedFiles: Array<String>,
+        changedFilesTruncated: Bool,
+        changedFilesUnavailable: Bool,
+        url: String,
+        reason: String
+    ) {
+        this.contractVersion = contractVersion
+        this.eventId = eventId
+        this.deliveryId = deliveryId
+        this.repo = repo
+        this.provider = provider
+        this.eventType = eventType
+        this.action = action
+        this.state = state
+        this.prNumber = prNumber
+        this.sourceBranch = sourceBranch
+        this.targetBranch = targetBranch
+        this.targetRef = targetRef
+        this.mergeCommitSha = mergeCommitSha
+        this.changedFiles = changedFiles
+        this.changedFilesTruncated = changedFilesTruncated
+        this.changedFilesUnavailable = changedFilesUnavailable
+        this.url = url
+        this.reason = reason
     }
 }
 
@@ -111,10 +184,19 @@ public func parseGitCodeWebhookPayload(eventName: String, payload: String): GitC
 func parseWebhookItem(root: JsonObject, kind: String, eventName: String): GitCodeWebhookParseResult {
     let attrs = nestedObject(root, ["object_attributes", "merge_request", "issue"])
     let action = firstJsonString(attrs, ["action", "state"])
+    let repo = webhookRepo(root)
+    if (kind == "pr" && isMergedMergeRequestWebhook(attrs)) {
+        if (repo.fullName().trimAscii() == "/") { return GitCodeWebhookParseResult(false, errorKind: "missing_repo", diagnostic: "payloadHash=${hashRawPayload(root.toJsonString())}") }
+        let itemId = firstJsonString(attrs, ["iid", "number", "id", "pull_request_number"])
+        if (itemId.isEmpty()) { return GitCodeWebhookParseResult(false, errorKind: "missing_item_id", diagnostic: "payloadHash=${hashRawPayload(root.toJsonString())}") }
+        return GitCodeWebhookParseResult(
+            true,
+            repositoryChanged: Some<GitCodeRepositoryChangedEvent>(parseWebhookRepositoryChanged(root, eventName, attrs, repo))
+        )
+    }
     if ((kind == "pr" && (action == "close" || action == "merge" || action == "merged")) || (kind == "issue" && action == "close")) {
         return GitCodeWebhookParseResult(true, ignored: true, ignoreReason: "non_reply_action")
     }
-    let repo = webhookRepo(root)
     if (repo.fullName().trimAscii() == "/") { return GitCodeWebhookParseResult(false, errorKind: "missing_repo", diagnostic: "payloadHash=${hashRawPayload(root.toJsonString())}") }
     let itemId = firstJsonString(attrs, ["iid", "number", "id", "pull_request_number"])
     if (itemId.isEmpty()) { return GitCodeWebhookParseResult(false, errorKind: "missing_item_id", diagnostic: "payloadHash=${hashRawPayload(root.toJsonString())}") }
@@ -146,6 +228,89 @@ func parseWebhookItem(root: JsonObject, kind: String, eventName: String): GitCod
             eventActorEmailHash: envelopeSubjectEmailHash(subjects.eventActor)
         ))
     )
+}
+
+public func isMergedMergeRequestWebhook(attrs: JsonObject): Bool {
+    let action = firstJsonString(attrs, ["action"]).trimAscii().toAsciiLower()
+    let state = firstJsonString(attrs, ["state"]).trimAscii().toAsciiLower()
+    action == "merge" || action == "merged" || state == "merged"
+}
+
+public func parseWebhookRepositoryChanged(root: JsonObject, eventName: String, attrs: JsonObject, repo: GitCodeRepo): GitCodeRepositoryChangedEvent {
+    let prNumber = firstJsonString(attrs, ["iid", "number", "id", "pull_request_number"])
+    let action = firstJsonString(attrs, ["action"])
+    let state = firstJsonString(attrs, ["state"])
+    let sourceBranch = firstJsonString(attrs, ["source_branch", "sourceBranch", "head_branch", "headBranch"])
+    let targetBranch = firstJsonString(attrs, ["target_branch", "targetBranch", "base_branch", "baseBranch"])
+    let targetRef = firstNonEmpty([firstJsonString(attrs, ["target_ref", "targetRef", "base_ref", "baseRef"]), if (targetBranch.isEmpty()) { "" } else { "refs/heads/${targetBranch}" }])
+    let mergeCommitSha = firstJsonString(attrs, ["merge_commit_sha", "mergeCommitSha", "merge_commit_id", "mergeCommitId"])
+    let url = firstNonEmpty([firstJsonString(attrs, ["url", "html_url", "web_url"]), "https://gitcode.com/${repo.fullName()}/pulls/${prNumber}"])
+    let files = webhookChangedFiles(attrs)
+    let truncated = firstJsonBool(attrs, ["changedFilesTruncated", "changed_files_truncated"], false)
+    let unavailable = files.unavailable || files.paths.size == 0
+    let deliveryId = firstJsonString(root, ["deliveryId", "delivery_id", "x_gitcode_delivery"])
+    GitCodeRepositoryChangedEvent(
+        GITCODE_REPOSITORY_CHANGED_CONTRACT_VERSION,
+        "${canonicalGitCodeEventId(repo, "pr", prNumber)}:repository_changed",
+        deliveryId,
+        repo.fullName(),
+        "gitcode",
+        if (eventName == "Merge Request Hook") { "merge_request" } else { eventName },
+        action,
+        state,
+        prNumber,
+        sourceBranch,
+        targetBranch,
+        targetRef,
+        mergeCommitSha,
+        files.paths,
+        truncated,
+        unavailable,
+        url,
+        "pr_merged"
+    )
+}
+
+class WebhookChangedFilesResult {
+    public let paths: Array<String>
+    public let unavailable: Bool
+    public init(paths: Array<String>, unavailable: Bool) {
+        this.paths = paths
+        this.unavailable = unavailable
+    }
+}
+
+func webhookChangedFiles(attrs: JsonObject): WebhookChangedFilesResult {
+    for (key in ["changedFiles", "changed_files", "files"]) {
+        match (attrs.get(key)) {
+            case Some(value) =>
+                let paths = ArrayList<String>()
+                try {
+                    for (item in value.asArray().getItems()) {
+                        let path = try {
+                            let obj = item.asObject()
+                            firstJsonString(obj, ["filename", "path", "new_path", "old_path", "name"])
+                        } catch (_: Exception) {
+                            jsonValueToString(item)
+                        }
+                        let clean = path.trimAscii()
+                        if (!clean.isEmpty() && !containsLocalPath(clean) && !containsSecret(clean) && !paths.contains(clean)) {
+                            paths.add(clean)
+                        }
+                    }
+                    return WebhookChangedFilesResult(paths.toArray(), false)
+                } catch (_: Exception) {
+                    let one = jsonValueToString(value).trimAscii()
+                    if (!one.isEmpty() && !containsLocalPath(one) && !containsSecret(one)) {
+                        paths.add(one)
+                        return WebhookChangedFilesResult(paths.toArray(), false)
+                    }
+                    return WebhookChangedFilesResult([], true)
+                }
+            case None => ()
+        }
+    }
+    WebhookChangedFilesResult([], true)
 }
 
 func parseWebhookNote(root: JsonObject, eventName: String): GitCodeWebhookParseResult {

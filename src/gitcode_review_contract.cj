@@ -4,6 +4,7 @@ import std.collection.*
 import stdx.encoding.json.JsonValue
 
 public let GITCODE_REVIEW_CONTRACT_VERSION = "gcm-metis-gitcode-review-v1"
+public let GITCODE_REPOSITORY_CHANGED_CONTRACT_VERSION = "gcm-ckb-repository-change-v1"
 
 public class GitCodeReviewRequestV1 {
     public let jobId: String
@@ -93,6 +94,29 @@ public func renderReviewRequestJson(
             "\"content\":{\"title\":\"${jsonEscape(compactSummary(redactSecrets(scanEventTitle(event)), limit: 160))}\",\"body\":\"${jsonEscape(compactSummary(redactSecrets(resolvedIssueFields.description), limit: 4096))}\"}" +
             contextJson +
         "}" +
+    "}"
+}
+
+public func renderRepositoryChangedEventJson(event: GitCodeRepositoryChangedEvent): String {
+    "{" +
+        "\"contractVersion\":\"${jsonEscape(event.contractVersion)}\"," +
+        "\"eventId\":\"${jsonEscape(event.eventId)}\"," +
+        "\"deliveryId\":\"${jsonEscape(event.deliveryId)}\"," +
+        "\"repo\":\"${jsonEscape(event.repo)}\"," +
+        "\"provider\":\"${jsonEscape(event.provider)}\"," +
+        "\"eventType\":\"${jsonEscape(event.eventType)}\"," +
+        "\"action\":\"${jsonEscape(event.action)}\"," +
+        "\"state\":\"${jsonEscape(event.state)}\"," +
+        "\"prNumber\":\"${jsonEscape(event.prNumber)}\"," +
+        "\"sourceBranch\":\"${jsonEscape(event.sourceBranch)}\"," +
+        "\"targetBranch\":\"${jsonEscape(event.targetBranch)}\"," +
+        "\"targetRef\":\"${jsonEscape(event.targetRef)}\"," +
+        "\"mergeCommitSha\":\"${jsonEscape(event.mergeCommitSha)}\"," +
+        "\"changedFiles\":${stringArrayJson(event.changedFiles).toJsonString()}," +
+        "\"changedFilesTruncated\":${event.changedFilesTruncated}," +
+        "\"changedFilesUnavailable\":${event.changedFilesUnavailable}," +
+        "\"url\":\"${jsonEscape(event.url)}\"," +
+        "\"reason\":\"${jsonEscape(event.reason)}\"" +
     "}"
 }
 

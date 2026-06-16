@@ -53,6 +53,34 @@ public class GitCodeWebhookETest {
         "}"
     }
 
+    private func mrMergePayload(action!: String = "merge", state!: String = "merged", repo!: String = "Cangjie/cangjie_tools", prNumber!: String = "9", includeMergeSha!: Bool = true, includeChangedFiles!: Bool = true): String {
+        let mergeSha = if (includeMergeSha) { ",\"merge_commit_sha\":\"abc123def\"" } else { "" }
+        let files = if (includeChangedFiles) { ",\"changedFiles\":[\"src/main.cj\",\"repo_list.md\"]" } else { "" }
+        "{" +
+            "\"object_kind\":\"merge_request\"," +
+            "\"project\":{\"path_with_namespace\":\"${repo}\"}," +
+            "\"object_attributes\":{\"iid\":${prNumber},\"action\":\"${action}\",\"state\":\"${state}\",\"source_branch\":\"feature/ckb\",\"target_branch\":\"main\",\"target_ref\":\"refs/heads/main\",\"title\":\"Merge CKB docs\",\"description\":\"ready\",\"url\":\"https://gitcode.com/${repo}/pulls/${prNumber}\"${mergeSha}${files}}," +
+            "\"user\":{\"name\":\"alice\",\"username\":\"alice\"}" +
+        "}"
+    }
+
+    private func mrMergePayloadMissingRepo(): String {
+        "{" +
+            "\"object_kind\":\"merge_request\"," +
+            "\"object_attributes\":{\"iid\":9,\"action\":\"merge\",\"state\":\"merged\",\"target_branch\":\"main\"}," +
+            "\"user\":{\"name\":\"alice\",\"username\":\"alice\"}" +
+        "}"
+    }
+
+    private func mrMergePayloadMissingNumber(): String {
+        "{" +
+            "\"object_kind\":\"merge_request\"," +
+            "\"project\":{\"path_with_namespace\":\"Cangjie/cangjie_tools\"}," +
+            "\"object_attributes\":{\"action\":\"merge\",\"state\":\"merged\",\"target_branch\":\"main\"}," +
+            "\"user\":{\"name\":\"alice\",\"username\":\"alice\"}" +
+        "}"
+    }
+
     private func issuePayload(): String {
         "{" +
             "\"object_kind\":\"issue\"," +
@@ -281,6 +309,7 @@ public class GitCodeWebhookETest {
         @Expect(mr.ok, true)
         @Expect(mr.event.id, "gitcode:cangjie/compiler:pr:71")
         @Expect(mr.event.itemKind, "pr")
+        @Expect(mr.repositoryChanged.isNone(), true)
         let note = parseGitCodeWebhookPayload("Note Hook", notePayload("MergeRequest"))
         @Expect(note.ok, true)
         @Expect(note.event.id, "gitcode:cangjie/compiler:pr:71:comment:9001")
@@ -293,6 +322,70 @@ public class GitCodeWebhookETest {
         @Expect(missing.ok, false)
         @Expect(missing.errorKind, "missing_repo")
         @Expect(missing.diagnostic.contains("{\"object_attributes\""), false)
+    }
+
+    @TestCase
+    public func gcm1Ut001MergeWebhookParsesRepositoryChangedInsteadOfNonReplyAction(): Unit {
+        // GCM1-UT-001
+        let parsed = parseGitCodeWebhookPayload("Merge Request Hook", mrMergePayload(action: "merge", state: "merged"))
+        @Expect(parsed.ok, true)
+        @Expect(parsed.ignored, false)
+        @Expect(parsed.ignoreReason, "")
+        @Expect(parsed.repositoryChanged.isSome(), true)
+        match (parsed.repositoryChanged) {
+            case Some(event) =>
+                @Expect(event.contractVersion, GITCODE_REPOSITORY_CHANGED_CONTRACT_VERSION)
+                @Expect(event.repo, "Cangjie/cangjie_tools")
+                @Expect(event.prNumber, "9")
+                @Expect(event.reason, "pr_merged")
+                @Expect(event.changedFilesUnavailable, false)
+            case None => @Expect(true, false)
+        }
+    }
+
+    @TestCase
+    public func gcm1Ut002OpenOrUpdatePrStillUsesOrdinaryReviewEvent(): Unit {
+        // GCM1-UT-002
+        let parsed = parseGitCodeWebhookPayload("Merge Request Hook", mrMergePayload(action: "update", state: "opened"))
+        @Expect(parsed.ok, true)
+        @Expect(parsed.repositoryChanged.isNone(), true)
+        @Expect(parsed.event.id, "gitcode:cangjie/cangjie_tools:pr:9")
+        @Expect(parsed.event.itemKind, "pr")
+    }
+
+    @TestCase
+    public func gcm1Bnd001MergePayloadMissingShaOrFilesMarksChangedFilesUnavailable(): Unit {
+        // GCM1-BND-001
+        let parsed = parseGitCodeWebhookPayload("Merge Request Hook", mrMergePayload(includeMergeSha: false, includeChangedFiles: false))
+        @Expect(parsed.ok, true)
+        match (parsed.repositoryChanged) {
+            case Some(event) =>
+                @Expect(event.mergeCommitSha, "")
+                @Expect(event.changedFiles.size, 0)
+                @Expect(event.changedFilesUnavailable, true)
+            case None => @Expect(true, false)
+        }
+    }
+
+    @TestCase
+    public func gcm1Bnd002OrdinaryNoteTextDoesNotBecomeRepositoryChanged(): Unit {
+        // GCM1-BND-002
+        let parsed = parseGitCodeWebhookPayload("Note Hook", notePayload("MergeRequest").replace("Looks good token=secret /Users/alice/.metis", "合入了 pull request 9"))
+        @Expect(parsed.ok, true)
+        @Expect(parsed.repositoryChanged.isNone(), true)
+        @Expect(parsed.event.itemKind, "pr")
+        @Expect(parsed.event.content.contains("pull request"), true)
+    }
+
+    @TestCase
+    public func gcm1Neg001MergePayloadMissingRepoOrPrNumberDeadLettersWithoutCkbSend(): Unit {
+        // GCM1-NEG-001
+        let missingRepo = parseGitCodeWebhookPayload("Merge Request Hook", mrMergePayloadMissingRepo())
+        @Expect(missingRepo.ok, false)
+        @Expect(missingRepo.errorKind, "missing_repo")
+        let missingNumber = parseGitCodeWebhookPayload("Merge Request Hook", mrMergePayloadMissingNumber())
+        @Expect(missingNumber.ok, false)
+        @Expect(missingNumber.errorKind, "missing_item_id")
     }
 
     @TestCase
@@ -310,6 +403,134 @@ public class GitCodeWebhookETest {
         @Expect(result.processed, 1)
         @Expect(state.hasSeen("gitcode:cangjie/compiler:pr:71"), true)
         @Expect(queue.countByStatus("processed"), 1)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func gcm1Bnd003DisabledCkbEventSinkDoesNotDispatchMergeToMetis(): Unit {
+        // GCM1-BND-003
+        let dir = tempDir("gcm1-disabled-sink")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: false)
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-disabled", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        let ckbSender = FakeHttpSender()
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, eventWriter: Some<GcmPluginStdioWriter>(writer), ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.processed, 1)
+        @Expect(result.retried, 0)
+        @Expect(result.deadLettered, 0)
+        @Expect(ckbSender.requests.size, 0)
+        @Expect(sink.lines.size, 0)
+        @Expect(queue.countByStatus("processed"), 1)
+        @Expect(auditContains(state, "repository_changed_detected"), true)
+        @Expect(auditContains(state, "ckb_event_sink", reason: "disabled"), true)
+        @Expect(state.audit[state.audit.size - 1].ckbEventStatus, "disabled")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func gcm1Pos001ProcessWebhookBatchPostsMergedPrOnlyToCkbEventSink(): Unit {
+        // GCM1-POS-001
+        let dir = tempDir("gcm1-ckb-sent")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890", timeoutMs: 1000, maxRequestBytes: 8192)
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-sent", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        let ckbSender = FakeHttpSender()
+        ckbSender.nextResponse = HttpResponseSpec(202, body: "{\"ok\":true,\"data\":{\"status\":\"accepted\",\"requestId\":\"req-1\",\"dedupeKey\":\"repo:9\"}}")
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, eventWriter: Some<GcmPluginStdioWriter>(writer), ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.processed, 1)
+        @Expect(result.retried, 0)
+        @Expect(result.deadLettered, 0)
+        @Expect(ckbSender.requests.size, 1)
+        @Expect(ckbSender.requests[0].method, "POST")
+        @Expect(ckbSender.requests[0].url, "http://127.0.0.1:18890/v1/events/gitcode/repository-changed")
+        @Expect(ckbSender.requests[0].body.contains("\"eventType\":\"merge_request\""), true)
+        @Expect(sink.lines.size, 0)
+        @Expect(auditContains(state, "ckb_event_sink", reason: "sent"), true)
+        @Expect(state.audit[state.audit.size - 1].ckbEventStatus, "sent")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func gcm1Pos002DuplicateCkbResponseMarksDeliveryProcessed(): Unit {
+        // GCM1-POS-002
+        let dir = tempDir("gcm1-ckb-duplicate")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890")
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-duplicate", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let ckbSender = FakeHttpSender()
+        ckbSender.nextResponse = HttpResponseSpec(200, body: "{\"ok\":true,\"data\":{\"status\":\"duplicate\",\"requestId\":\"req-dup\",\"dedupeKey\":\"repo:9\"}}")
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.processed, 1)
+        @Expect(queue.countByStatus("processed"), 1)
+        @Expect(auditContains(state, "ckb_event_sink", reason: "duplicate"), true)
+        @Expect(state.audit[state.audit.size - 1].ckbEventStatus, "duplicate")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func gcm1Neg002PermanentCkbFailureDeadLettersDelivery(): Unit {
+        // GCM1-NEG-002
+        let dir = tempDir("gcm1-ckb-permanent")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890")
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-permanent", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let ckbSender = FakeHttpSender()
+        ckbSender.nextResponse = HttpResponseSpec(401, body: "{\"ok\":false,\"error\":{\"code\":\"ckb.unauthorized\"}}")
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.processed, 0)
+        @Expect(result.deadLettered, 1)
+        @Expect(queue.countByStatus("dead-letter"), 1)
+        @Expect(auditContains(state, "ckb_event_sink", reason: "send_failed"), true)
+        @Expect(state.audit[state.audit.size - 1].ckbEventStatus, "send_failed")
+        @Expect(state.audit[state.audit.size - 1].ckbEventErrorCode, "ckb.unauthorized")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func gcm1Neg003TransientCkbFailureKeepsDeliveryRetryable(): Unit {
+        // GCM1-NEG-003
+        let dir = tempDir("gcm1-ckb-transient")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890", retryTransient: true)
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-transient", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let ckbSender = FakeHttpSender()
+        ckbSender.nextResponse = HttpResponseSpec(503, body: "{\"ok\":false,\"error\":{\"code\":\"ckb.unavailable\"}}")
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.processed, 0)
+        @Expect(result.retried, 1)
+        @Expect(queue.countByStatus("pending"), 1)
+        @Expect(queue.countByStatus("processed"), 0)
+        @Expect(auditContains(state, "ckb_event_sink", reason: "retryable_failed"), true)
+        @Expect(state.audit[state.audit.size - 1].ckbEventStatus, "retryable_failed")
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
     }
 

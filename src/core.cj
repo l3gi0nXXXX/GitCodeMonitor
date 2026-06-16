@@ -95,6 +95,31 @@ public class EventFilterConfig {
     }
 }
 
+public class CkbEventSinkConfig {
+    public var enabled: Bool
+    public var endpoint: String
+    public var tokenFile: String
+    public var timeoutMs: Int64
+    public var maxRequestBytes: Int64
+    public var retryTransient: Bool
+
+    public init(
+        enabled!: Bool = false,
+        endpoint!: String = "",
+        tokenFile!: String = "",
+        timeoutMs!: Int64 = 5000,
+        maxRequestBytes!: Int64 = 65536,
+        retryTransient!: Bool = true
+    ) {
+        this.enabled = enabled
+        this.endpoint = endpoint.trimAscii()
+        this.tokenFile = tokenFile.trimAscii()
+        this.timeoutMs = timeoutMs
+        this.maxRequestBytes = maxRequestBytes
+        this.retryTransient = retryTransient
+    }
+}
+
 public class MonitorConfig {
     public var orgs: Array<String>
     public var fullScanIntervalMinutes: Int64
@@ -122,6 +147,7 @@ public class MonitorConfig {
     public var eventFilter: EventFilterConfig
     public var webhook: WebhookReceiverConfig
     public var maintainerNotificationEmail: MaintainerNotificationEmailConfig
+    public var ckbEventSink: CkbEventSinkConfig
 
     public init() {
         this.orgs = ["cangjie", "cangjie-sig", "cangjie-tpc"]
@@ -150,6 +176,7 @@ public class MonitorConfig {
         this.eventFilter = EventFilterConfig()
         this.webhook = defaultWebhookReceiverConfigForStatePath(this.statePath)
         this.maintainerNotificationEmail = MaintainerNotificationEmailConfig()
+        this.ckbEventSink = CkbEventSinkConfig()
     }
 }
 
@@ -209,7 +236,32 @@ public func validateConfig(config: MonitorConfig): String {
     if (!webhookValidation.ok) {
         return "webhook ${webhookValidation.status}"
     }
+    let ckbEventSinkValidation = validateCkbEventSinkConfig(config.ckbEventSink)
+    if (ckbEventSinkValidation != "ok") {
+        return "ckbEventSink ${ckbEventSinkValidation}"
+    }
     return "ok"
+}
+
+public func validateCkbEventSinkConfig(config: CkbEventSinkConfig): String {
+    if (!config.enabled) { return "ok" }
+    if (config.endpoint.trimAscii().isEmpty()) { return "endpoint_required" }
+    if (!ckbEventSinkEndpointAllowed(config.endpoint)) { return "endpoint_not_allowed" }
+    if (config.timeoutMs < 1000 || config.timeoutMs > 30000) { return "timeoutMs" }
+    if (config.maxRequestBytes <= 0) { return "maxRequestBytes" }
+    "ok"
+}
+
+func ckbEventSinkEndpointAllowed(endpoint: String): Bool {
+    let value = endpoint.trimAscii().toAsciiLower()
+    if (!value.startsWith("http://127.0.0.1:")) { return false }
+    let rest = value["http://127.0.0.1:".size..value.size]
+    let port = rest.split("/")[0]
+    if (port.isEmpty()) { return false }
+    for (ch in port.runes()) {
+        if (ch < r'0' || ch > r'9') { return false }
+    }
+    true
 }
 
 public func validateEventFilterConfig(filter: EventFilterConfig): String {
@@ -259,6 +311,7 @@ public func configSummary(config: MonitorConfig): String {
         "gitCodeAuth=${config.gitCodeAuthMode}:${auth}\n" +
         "dryRun=${config.dryRun}\n" +
         "autoReply=${config.autoReply}\n" +
+        "ckbEventSink=${if (config.ckbEventSink.enabled) { "enabled" } else { "disabled" }}\n" +
         "${writebackScopeSummary(config)}\n" +
         "allowlist=${joinStrings(config.repoAllowlist, ",")}\n" +
         "recordOnlyEnabled=${config.authorPolicy.recordOnlyEnabled}\n" +
@@ -456,6 +509,10 @@ public class AuditRecord {
     public var emailFailedCount: Int64
     public var emailRetryable: Bool
     public var emailDiagnostic: String
+    public var ckbEventStatus: String
+    public var ckbEventRequestId: String
+    public var ckbEventDedupeKey: String
+    public var ckbEventErrorCode: String
 
     public init(eventId: String, status!: String = "pending", reason!: String = "") {
         this.eventId = eventId
@@ -472,6 +529,10 @@ public class AuditRecord {
         this.emailFailedCount = 0
         this.emailRetryable = false
         this.emailDiagnostic = ""
+        this.ckbEventStatus = ""
+        this.ckbEventRequestId = ""
+        this.ckbEventDedupeKey = ""
+        this.ckbEventErrorCode = ""
     }
 }
 
@@ -727,6 +788,10 @@ public class StateStore {
                         audit.emailFailedCount = readJsonInt(row, "emailFailedCount")
                         audit.emailRetryable = firstJsonBool(row, ["emailRetryable"], false)
                         audit.emailDiagnostic = readJsonString(row, "emailDiagnostic")
+                        audit.ckbEventStatus = readJsonString(row, "ckbEventStatus")
+                        audit.ckbEventRequestId = readJsonString(row, "ckbEventRequestId")
+                        audit.ckbEventDedupeKey = readJsonString(row, "ckbEventDedupeKey")
+                        audit.ckbEventErrorCode = readJsonString(row, "ckbEventErrorCode")
                         state.addAudit(audit)
                     }
                 case None => ()
@@ -786,6 +851,10 @@ public func stateToJson(state: MonitorState): JsonObject {
         row.put("emailFailedCount", JsonInt(record.emailFailedCount))
         row.put("emailRetryable", JsonBool(record.emailRetryable))
         row.put("emailDiagnostic", JsonString(record.emailDiagnostic))
+        row.put("ckbEventStatus", JsonString(record.ckbEventStatus))
+        row.put("ckbEventRequestId", JsonString(record.ckbEventRequestId))
+        row.put("ckbEventDedupeKey", JsonString(record.ckbEventDedupeKey))
+        row.put("ckbEventErrorCode", JsonString(record.ckbEventErrorCode))
         audits.add(row)
     }
     root.put("audit", audits)
@@ -2037,6 +2106,10 @@ public func containsLocalPath(text: String): Bool {
 
 func applyConfigObject(config: MonitorConfig, root: JsonObject): Unit {
     applyMonitorSection(config, root)
+    match (root.get("ckbEventSink")) {
+        case Some(v) => try { applyCkbEventSinkSection(config.ckbEventSink, v.asObject()) } catch (_: Exception) { () }
+        case None => ()
+    }
     match (root.get("gitcode")) {
         case Some(v) => try { applyGitCodeSection(config, v.asObject()) } catch (_: Exception) { () }
         case None => applyGitCodeSection(config, root)
@@ -2082,6 +2155,23 @@ func applyGitCodeSection(config: MonitorConfig, obj: JsonObject): Unit {
         case Some(v) => try { applyMaintainerNotificationSection(config, v.asObject()) } catch (_: Exception) { () }
         case None => ()
     }
+    match (obj.get("ckbEventSink")) {
+        case Some(v) => try { applyCkbEventSinkSection(config.ckbEventSink, v.asObject()) } catch (_: Exception) { () }
+        case None => ()
+    }
+}
+
+func applyCkbEventSinkSection(config: CkbEventSinkConfig, obj: JsonObject): Unit {
+    config.enabled = firstJsonBool(obj, ["enabled"], config.enabled)
+    let endpoint = firstJsonString(obj, ["endpoint", "url"])
+    if (!endpoint.isEmpty()) { config.endpoint = endpoint.trimAscii() }
+    let tokenFile = firstJsonString(obj, ["tokenFile", "eventTokenFile"])
+    if (!tokenFile.isEmpty()) { config.tokenFile = tokenFile.trimAscii() }
+    let timeout = firstJsonInt(obj, ["timeoutMs"])
+    if (timeout > 0) { config.timeoutMs = timeout }
+    let maxBytes = firstJsonInt(obj, ["maxRequestBytes"])
+    if (maxBytes > 0) { config.maxRequestBytes = maxBytes }
+    config.retryTransient = firstJsonBool(obj, ["retryTransient"], config.retryTransient)
 }
 
 func applyEventFilterSection(config: MonitorConfig, obj: JsonObject): Unit {
