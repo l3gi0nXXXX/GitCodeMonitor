@@ -72,6 +72,27 @@ public class GitCodeMonitorPluginLeaseTest {
     }
 
     @TestCase
+    public func leaseHeartbeatRuntimeSnapshotRecordsWriteFailure(): Unit {
+        // T3-U2
+        let dir = tempDir("gcm-lease-heartbeat-failed")
+        let badParent = dir.join("lease-parent-file")
+        File.writeTo(badParent, "not-a-directory".toArray())
+        let badPath = badParent.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-heartbeat-failed", 101, 202, "127.0.0.1", 19096, 1000, 1000, "running", "")
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(badPath, lease, intervalMs: 1)
+
+        let written = heartbeat.tickOnce(8000)
+        let snapshot = heartbeat.snapshot()
+
+        @Expect(written.ok, false)
+        @Expect(written.status, "lease_write_failed")
+        @Expect(snapshot.status, "degraded")
+        @Expect(snapshot.lastWriteStatus, "lease_write_failed")
+        @Expect(snapshot.failureCount, 1)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
     public func p2u002LeaseBaseRecordSemanticsStayStable(): Unit {
         // T-P2-U-002
         let dir = tempDir("gcm-p2-u002-lease-semantics")

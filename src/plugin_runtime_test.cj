@@ -80,6 +80,37 @@ public class GitCodeMonitorPluginRuntimeTest {
     }
 
     @TestCase
+    public func initializePayloadIncludesSafeRuntimeBuild(): Unit {
+        // T5-U1, T5-B1
+        let path = tempConfigPath("gcm-plugin-init-runtime-build")
+        writeConfig(path, text: "{\"monitor\":{\"fullScanIntervalMinutes\":10,\"dryRun\":true,\"statePath\":\".gitcodemonitor/state.json\"},\"gitcode\":{\"baseUrl\":\"https://api.gitcode.com/api/v5\",\"token\":\"fake-token\",\"ckbEventSink\":{\"enabled\":true,\"endpoint\":\"http://127.0.0.1:18890\",\"tokenFile\":\"/Users/alice/.metis/token\"}}}")
+
+        let initResult = initializeGcmPlugin(ServiceInitializeRequest("1.0", configRef: path))
+        let payload = gcmInitializeResponsePayload(initResult)
+        let unavailable = buildGcmRuntimeBuildInfo(binaryPath: "/definitely/missing/gitcodemonitor")
+
+        @Expect(payload.contains("\"runtimeBuild\""), true)
+        @Expect(payload.contains("\"pid\""), true)
+        @Expect(payload.contains("\"binaryPath\""), true)
+        @Expect(payload.contains("\"gitCommit\""), true)
+        @Expect(payload.contains("fake-token"), false)
+        @Expect(payload.contains("Authorization"), false)
+        @Expect(payload.contains("/Users/alice"), false)
+        @Expect(unavailable.binaryPath, "unavailable")
+        if (exists(Path(path))) { remove(Path(path)) }
+    }
+
+    @TestCase
+    public func pluginRuntimeShutdownReasonsAreExplicitAndDiagnosticOnly(): Unit {
+        // T3-U1, T3-P1
+        let runtimeSource = readFixture("src/plugin_runtime.cj")
+        @Expect(runtimeSource.contains("appendGcmRuntimeDiagnostic(\"plugin_shutdown\""), true)
+        @Expect(runtimeSource.contains("reason: \"stop_request\""), true)
+        @Expect(runtimeSource.contains("reason: \"stdin_eof\""), true)
+        @Expect(runtimeSource.contains("reason: \"main_loop_exception\""), true)
+    }
+
+    @TestCase
     public func initializeReportsWebhookReceiverDisabledWithoutSecretLeaks(): Unit {
         let dir = tempRuntimeDir("gcm-plugin-init-webhook-disabled")
         let path = dir.join("gcm.json").toString()

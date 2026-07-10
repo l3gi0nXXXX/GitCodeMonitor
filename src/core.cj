@@ -102,6 +102,12 @@ public class CkbEventSinkConfig {
     public var timeoutMs: Int64
     public var maxRequestBytes: Int64
     public var retryTransient: Bool
+    public var initialRetryMs: Int64
+    public var maxRetryMs: Int64
+    public var maxAttempts: Int64
+    public var circuitBreakAfter: Int64
+    public var circuitOpenMs: Int64
+    public var probeAfterMs: Int64
 
     public init(
         enabled!: Bool = false,
@@ -109,7 +115,13 @@ public class CkbEventSinkConfig {
         tokenFile!: String = "",
         timeoutMs!: Int64 = 5000,
         maxRequestBytes!: Int64 = 65536,
-        retryTransient!: Bool = true
+        retryTransient!: Bool = true,
+        initialRetryMs!: Int64 = 60000,
+        maxRetryMs!: Int64 = 1800000,
+        maxAttempts!: Int64 = 10,
+        circuitBreakAfter!: Int64 = 5,
+        circuitOpenMs!: Int64 = 300000,
+        probeAfterMs!: Int64 = 60000
     ) {
         this.enabled = enabled
         this.endpoint = endpoint.trimAscii()
@@ -117,6 +129,12 @@ public class CkbEventSinkConfig {
         this.timeoutMs = timeoutMs
         this.maxRequestBytes = maxRequestBytes
         this.retryTransient = retryTransient
+        this.initialRetryMs = initialRetryMs
+        this.maxRetryMs = maxRetryMs
+        this.maxAttempts = maxAttempts
+        this.circuitBreakAfter = circuitBreakAfter
+        this.circuitOpenMs = circuitOpenMs
+        this.probeAfterMs = probeAfterMs
     }
 }
 
@@ -249,13 +267,22 @@ public func validateCkbEventSinkConfig(config: CkbEventSinkConfig): String {
     if (!ckbEventSinkEndpointAllowed(config.endpoint)) { return "endpoint_not_allowed" }
     if (config.timeoutMs < 1000 || config.timeoutMs > 30000) { return "timeoutMs" }
     if (config.maxRequestBytes <= 0) { return "maxRequestBytes" }
+    if (config.initialRetryMs < 1000) { return "initialRetryMs" }
+    if (config.maxRetryMs < config.initialRetryMs) { return "maxRetryMs" }
+    if (config.maxAttempts < 1) { return "maxAttempts" }
+    if (config.circuitBreakAfter < 1) { return "circuitBreakAfter" }
+    if (config.circuitOpenMs < 1000) { return "circuitOpenMs" }
+    if (config.probeAfterMs < 1000) { return "probeAfterMs" }
     "ok"
 }
 
 func ckbEventSinkEndpointAllowed(endpoint: String): Bool {
     let value = endpoint.trimAscii().toAsciiLower()
-    if (!value.startsWith("http://127.0.0.1:")) { return false }
-    let rest = value["http://127.0.0.1:".size..value.size]
+    let prefix = "http://127.0.0.1:"
+    if (!value.startsWith(prefix)) { return false }
+    let runes = value.toRuneArray()
+    let prefixSize = prefix.toRuneArray().size
+    let rest = String(runes[prefixSize..runes.size])
     let port = rest.split("/")[0]
     if (port.isEmpty()) { return false }
     for (ch in port.runes()) {
@@ -551,6 +578,9 @@ public class MonitorState {
     public var baselineCreatedAtMs: Int64 = 0
     public var transientAuditCount: Int64 = 0
     public var duplicateAuditSuppressedCount: Int64 = 0
+    public var ckbEventSinkCircuitState: String = "closed"
+    public var ckbEventSinkConsecutiveTransientFailures: Int64 = 0
+    public var ckbEventSinkCircuitOpenedAtMs: Int64 = 0
 
     public init() {}
 
@@ -745,6 +775,10 @@ public class StateStore {
             let root = JsonValue.fromStr(String.fromUtf8(File.readFrom(path))).asObject()
             state.lastFullScanAtMs = readJsonInt(root, "lastFullScanAtMs")
             state.skippedOverlappingScans = readJsonInt(root, "skippedOverlappingScans")
+            let circuitState = readJsonString(root, "ckbEventSinkCircuitState").trimAscii()
+            if (!circuitState.isEmpty()) { state.ckbEventSinkCircuitState = circuitState }
+            state.ckbEventSinkConsecutiveTransientFailures = readJsonInt(root, "ckbEventSinkConsecutiveTransientFailures")
+            state.ckbEventSinkCircuitOpenedAtMs = readJsonInt(root, "ckbEventSinkCircuitOpenedAtMs")
             for (id in readJsonStringArray(root, "seenEvents")) { state.markSeen(id) }
             state.baselineCreatedAtMs = readJsonInt(root, "baselineCreatedAtMs")
             match (root.get("baselineScopes")) {
@@ -815,6 +849,9 @@ public func stateToJson(state: MonitorState): JsonObject {
     root.put("lastFullScanAtMs", JsonInt(state.lastFullScanAtMs))
     root.put("skippedOverlappingScans", JsonInt(state.skippedOverlappingScans))
     root.put("baselineCreatedAtMs", JsonInt(state.baselineCreatedAtMs))
+    root.put("ckbEventSinkCircuitState", JsonString(state.ckbEventSinkCircuitState))
+    root.put("ckbEventSinkConsecutiveTransientFailures", JsonInt(state.ckbEventSinkConsecutiveTransientFailures))
+    root.put("ckbEventSinkCircuitOpenedAtMs", JsonInt(state.ckbEventSinkCircuitOpenedAtMs))
     root.put("seenEvents", stringArrayJson(state.seenIds()))
     let baselineScopes = JsonArray([])
     for (scopeKey in state.baselineScopeIds()) {
@@ -2172,6 +2209,18 @@ func applyCkbEventSinkSection(config: CkbEventSinkConfig, obj: JsonObject): Unit
     let maxBytes = firstJsonInt(obj, ["maxRequestBytes"])
     if (maxBytes > 0) { config.maxRequestBytes = maxBytes }
     config.retryTransient = firstJsonBool(obj, ["retryTransient"], config.retryTransient)
+    let initialRetryMs = firstJsonInt(obj, ["initialRetryMs"])
+    if (initialRetryMs > 0) { config.initialRetryMs = initialRetryMs }
+    let maxRetryMs = firstJsonInt(obj, ["maxRetryMs"])
+    if (maxRetryMs > 0) { config.maxRetryMs = maxRetryMs }
+    let maxAttempts = firstJsonInt(obj, ["maxAttempts"])
+    if (maxAttempts > 0) { config.maxAttempts = maxAttempts }
+    let circuitBreakAfter = firstJsonInt(obj, ["circuitBreakAfter"])
+    if (circuitBreakAfter > 0) { config.circuitBreakAfter = circuitBreakAfter }
+    let circuitOpenMs = firstJsonInt(obj, ["circuitOpenMs"])
+    if (circuitOpenMs > 0) { config.circuitOpenMs = circuitOpenMs }
+    let probeAfterMs = firstJsonInt(obj, ["probeAfterMs"])
+    if (probeAfterMs > 0) { config.probeAfterMs = probeAfterMs }
 }
 
 func applyEventFilterSection(config: MonitorConfig, obj: JsonObject): Unit {

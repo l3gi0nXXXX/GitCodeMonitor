@@ -347,7 +347,11 @@ public class WebhookHttpServerRuntime {
 }
 
 private func appendGcmListenerDiagnostic(phase: String, detail!: String = ""): Unit {
-    let path = gcmListenerDiagnosticPath()
+    appendGcmRuntimeDiagnostic(phase, detail: detail)
+}
+
+public func appendGcmRuntimeDiagnostic(phase: String, detail!: String = ""): Unit {
+    let path = gcmRuntimeDiagnosticPath()
     if (path.isEmpty()) { return }
     let safePhase = phase.trimAscii()
     if (safePhase.isEmpty()) { return }
@@ -370,7 +374,7 @@ private func appendGcmListenerDiagnostic(phase: String, detail!: String = ""): U
     }
 }
 
-private func gcmListenerDiagnosticPath(): String {
+private func gcmRuntimeDiagnosticPath(): String {
     let leasePath = match (getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")) {
         case Some(value) => value.trimAscii()
         case None => ""

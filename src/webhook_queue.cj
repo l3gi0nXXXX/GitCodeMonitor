@@ -93,11 +93,19 @@ public class WebhookQueue {
     public func markRetry(deliveryId: String, errorKind: String, nextAttemptAtMs: Int64): WebhookQueueResult {
         match (loadFromStatus("processing", deliveryId)) {
             case Some(delivery) =>
-                let attempts = delivery.attempts + 1
-                let retry = delivery.withStatus("pending", attempts: attempts, lastError: errorKind, nextAttemptAtMs: nextAttemptAtMs)
-                File.writeTo(Path(statusPath("pending", deliveryId)), webhookDeliveryToJson(retry).toJsonString().toArray())
-                try { remove(Path(statusPath("processing", deliveryId))) } catch (_: Exception) { () }
-                WebhookQueueResult(true, "retry_scheduled")
+                try {
+                    let attempts = delivery.attempts + 1
+                    let retry = delivery.withStatus("pending", attempts: attempts, lastError: errorKind, nextAttemptAtMs: nextAttemptAtMs)
+                    File.writeTo(Path(statusPath("pending", deliveryId)), webhookDeliveryToJson(retry).toJsonString().toArray())
+                    try {
+                        remove(Path(statusPath("processing", deliveryId)))
+                    } catch (e: Exception) {
+                        return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+                    }
+                    WebhookQueueResult(true, "retry_scheduled")
+                } catch (e: Exception) {
+                    WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+                }
             case None => WebhookQueueResult(false, "delivery_not_found")
         }
     }
@@ -165,10 +173,18 @@ public class WebhookQueue {
     private func moveKnown(deliveryId: String, fromStatus: String, toStatus: String, lastError!: String = "", processedEventId!: String = ""): WebhookQueueResult {
         match (loadFromStatus(fromStatus, deliveryId)) {
             case Some(delivery) =>
-                let moved = delivery.withStatus(toStatus, lastError: lastError, processedEventId: processedEventId)
-                File.writeTo(Path(statusPath(toStatus, deliveryId)), webhookDeliveryToJson(moved).toJsonString().toArray())
-                try { remove(Path(statusPath(fromStatus, deliveryId))) } catch (_: Exception) { () }
-                WebhookQueueResult(true, if (toStatus == "processed") { "processed" } else if (toStatus == "dead-letter") { "dead_lettered" } else { toStatus })
+                try {
+                    let moved = delivery.withStatus(toStatus, lastError: lastError, processedEventId: processedEventId)
+                    File.writeTo(Path(statusPath(toStatus, deliveryId)), webhookDeliveryToJson(moved).toJsonString().toArray())
+                    try {
+                        remove(Path(statusPath(fromStatus, deliveryId)))
+                    } catch (e: Exception) {
+                        return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+                    }
+                    WebhookQueueResult(true, if (toStatus == "processed") { "processed" } else if (toStatus == "dead-letter") { "dead_lettered" } else { toStatus })
+                } catch (e: Exception) {
+                    WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+                }
             case None => WebhookQueueResult(false, "delivery_not_found")
         }
     }

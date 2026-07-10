@@ -71,6 +71,7 @@ public class WebhookProcessorLoopRuntime {
     private let failureSleepMs: Int64
     private let maxConsecutiveWorkBatchesBeforeYield: Int64
     private let workYieldMs: Int64
+    private let pluginStdioMode: Bool
     private let lock = Mutex()
     private let stopRequested = AtomicBool(false)
     private var worker: Option<Future<Unit>> = None
@@ -98,7 +99,8 @@ public class WebhookProcessorLoopRuntime {
         idleSleepMs!: Int64 = 1000,
         failureSleepMs!: Int64 = 5000,
         maxConsecutiveWorkBatchesBeforeYield!: Int64 = 10,
-        workYieldMs!: Int64 = 1
+        workYieldMs!: Int64 = 1,
+        pluginStdioMode!: Bool = false
     ) {
         this.config = config
         this.runtime = runtime
@@ -108,6 +110,7 @@ public class WebhookProcessorLoopRuntime {
         this.failureSleepMs = if (failureSleepMs < 0) { 0 } else { failureSleepMs }
         this.maxConsecutiveWorkBatchesBeforeYield = if (maxConsecutiveWorkBatchesBeforeYield <= 0) { 10 } else { maxConsecutiveWorkBatchesBeforeYield }
         this.workYieldMs = if (workYieldMs < 0) { 0 } else { workYieldMs }
+        this.pluginStdioMode = pluginStdioMode
     }
 
     public func start(eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>): Unit {
@@ -142,7 +145,11 @@ public class WebhookProcessorLoopRuntime {
     }
 
     public func tick(nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds(), eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>): WebhookProcessorLoopTickResult {
-        let result = processWebhookBatch(this.config, this.runtime, this.state, this.queue, nowMs: nowMs, maxItems: this.config.webhook.processor.maxBatchSize, eventWriter: eventWriter)
+        let result = try {
+            processWebhookBatch(this.config, this.runtime, this.state, this.queue, nowMs: nowMs, maxItems: this.config.webhook.processor.maxBatchSize, eventWriter: eventWriter, pluginStdioMode: this.pluginStdioMode)
+        } catch (e: Exception) {
+            this.recordProcessorLoopException(e)
+        }
         let didWork = result.processed > 0 || result.ignored > 0 || result.retried > 0 || result.deadLettered > 0
         var sleepMs: Int64 = 0
         if (!result.ok) {
@@ -179,6 +186,12 @@ public class WebhookProcessorLoopRuntime {
         WebhookProcessorLoopTickResult(result, sleepMs)
     }
 
+    private func recordProcessorLoopException(e: Exception): WebhookBatchResult {
+        let diagnostic = redactServicePayload(e.message).rawHash
+        appendGcmRuntimeDiagnostic("webhook_processor_loop_exception", detail: "errorHash=${diagnostic}")
+        WebhookBatchResult(false, "processor_loop_exception", diagnostic: diagnostic)
+    }
+
     public func snapshot(): WebhookProcessorLoopSnapshot {
         synchronized(this.lock) {
             WebhookProcessorLoopSnapshot(
@@ -202,7 +215,11 @@ public class WebhookProcessorLoopRuntime {
 
     private func runLoop(eventWriter: ?GcmPluginStdioWriter): Unit {
         while (!this.stopRequested.load() && !Thread.currentThread.hasPendingCancellation) {
-            let ticked = this.tick(eventWriter: eventWriter)
+            let ticked = try {
+                this.tick(eventWriter: eventWriter)
+            } catch (e: Exception) {
+                WebhookProcessorLoopTickResult(this.recordProcessorLoopException(e), this.failureSleepMs)
+            }
             if (ticked.sleepMs > 0) {
                 sleep(Duration.millisecond * ticked.sleepMs)
             }

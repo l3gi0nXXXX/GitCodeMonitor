@@ -1,7 +1,7 @@
 package gitcodemonitor
 
 import std.collection.ArrayList
-import std.env.{getStdOut, getVariable}
+import std.env.{getProcessId, getStdOut, getVariable}
 import std.fs.{File, OpenMode, Path, exists}
 import std.io.StringReader
 import std.sync.Mutex
@@ -20,6 +20,31 @@ public class ServiceInitializeRequest {
     }
 }
 
+public class GcmRuntimeBuildInfo {
+    public let pid: Int64
+    public let cwd: String
+    public let binaryPath: String
+    public let version: String
+    public let buildTime: String
+    public let gitCommit: String
+
+    public init(
+        pid: Int64,
+        cwd!: String = "unavailable",
+        binaryPath!: String = "unavailable",
+        version!: String = "0.1.0",
+        buildTime!: String = "unavailable",
+        gitCommit!: String = "unavailable"
+    ) {
+        this.pid = pid
+        this.cwd = cwd.trimAscii()
+        this.binaryPath = binaryPath.trimAscii()
+        this.version = version.trimAscii()
+        this.buildTime = buildTime.trimAscii()
+        this.gitCommit = gitCommit.trimAscii()
+    }
+}
+
 public class ServiceInitializeResult {
     public let ok: Bool
     public let status: String
@@ -28,6 +53,7 @@ public class ServiceInitializeResult {
     public let capabilities: ArrayList<ServiceCapabilityRecord>
     public let diagnostic: String
     public let webhookReceiver: WebhookReceiverRuntimeStatus
+    public let runtimeBuild: GcmRuntimeBuildInfo
 
     public init(
         ok: Bool,
@@ -36,7 +62,8 @@ public class ServiceInitializeResult {
         protocolVersion!: String = GCM_SERVICE_PROTOCOL_VERSION,
         capabilities!: ArrayList<ServiceCapabilityRecord> = ArrayList<ServiceCapabilityRecord>(),
         diagnostic!: String = "",
-        webhookReceiver!: WebhookReceiverRuntimeStatus = WebhookReceiverRuntimeStatus("unknown")
+        webhookReceiver!: WebhookReceiverRuntimeStatus = WebhookReceiverRuntimeStatus("unknown"),
+        runtimeBuild!: GcmRuntimeBuildInfo = buildGcmRuntimeBuildInfo()
     ) {
         this.ok = ok
         this.status = status
@@ -45,6 +72,7 @@ public class ServiceInitializeResult {
         this.capabilities = capabilities
         this.diagnostic = diagnostic
         this.webhookReceiver = webhookReceiver
+        this.runtimeBuild = runtimeBuild
     }
 }
 
@@ -493,8 +521,10 @@ private func shutdownGcmPluginRuntime(
     leasePath: ?String,
     heartbeat: ?GcmPluginLeaseHeartbeatRuntime,
     processorLoop: WebhookProcessorLoopRuntime,
-    listener: WebhookHttpServerRuntime
+    listener: WebhookHttpServerRuntime,
+    reason!: String = "shutdown"
 ): Unit {
+    appendGcmRuntimeDiagnostic("plugin_shutdown", detail: "reason=${reason.trimAscii()}")
     heartbeat?.stop()
     let _ = runtime.store.save(state)
     match (leasePath) {
@@ -525,7 +555,7 @@ public func gcmPluginMain(args: Array<String>): Int64 {
     let queue = WebhookQueue(loaded.config.webhook.queueDir)
     let listener = WebhookHttpServerRuntime(loaded.config, queue)
     let _ = listener.start()
-    let processorLoop = WebhookProcessorLoopRuntime(loaded.config, runtime, state, queue)
+    let processorLoop = WebhookProcessorLoopRuntime(loaded.config, runtime, state, queue, pluginStdioMode: true)
     processorLoop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
     let startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
     var heartbeatRuntime: ?GcmPluginLeaseHeartbeatRuntime = None<GcmPluginLeaseHeartbeatRuntime>
@@ -565,16 +595,17 @@ public func gcmPluginMain(args: Array<String>): Int64 {
                         startGcmScanJobWorker(handled.asyncJobId, loaded.config, runtime, state, jobs, writer)
                     }
                     if (handled.shouldStop) {
-                        shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener)
+                        shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener, reason: "stop_request")
                         return 0
                     }
                 case None =>
-                    shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener)
+                    shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener, reason: "stdin_eof")
                     return 0
             }
         }
-    } catch (_: Exception) {
-        shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener)
+    } catch (e: Exception) {
+        appendGcmRuntimeDiagnostic("plugin_main_exception", detail: "errorHash=${redactServicePayload(e.message).rawHash}")
+        shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener, reason: "main_loop_exception")
         return 2
     }
     0
@@ -625,8 +656,46 @@ public func gcmInitializeResponsePayload(result: ServiceInitializeResult): Strin
         "\"webhookBind\":\"${jsonEscape(result.webhookReceiver.bind)}\"," +
         "\"webhookEndpointCount\":${result.webhookReceiver.endpointCount}," +
         "\"webhookQueueDir\":\"${jsonEscape(redactServicePayload(result.webhookReceiver.queueDir).text)}\"," +
+        "\"runtimeBuild\":${gcmRuntimeBuildInfoJson(result.runtimeBuild)}," +
         "\"diagnostic\":\"${jsonEscape(result.webhookReceiver.diagnostic)}\"," +
         "\"lastError\":\"${jsonEscape(result.webhookReceiver.lastError)}\"}"
+}
+
+public func buildGcmRuntimeBuildInfo(binaryPath!: String = ""): GcmRuntimeBuildInfo {
+    let cwd = safeRuntimeBuildField(getVariable("PWD") ?? "")
+    let configuredBinary = binaryPath.trimAscii()
+    let envBinary = getVariable("_") ?? ""
+    let rawBinary = if (!configuredBinary.isEmpty()) { configuredBinary } else { envBinary }
+    let safeBinary = safeRuntimeBuildBinaryPath(rawBinary)
+    GcmRuntimeBuildInfo(getProcessId(), cwd: cwd, binaryPath: safeBinary)
+}
+
+private func safeRuntimeBuildField(raw: String): String {
+    let value = raw.trimAscii()
+    if (value.isEmpty()) { return "unavailable" }
+    let safe = redactServicePayload(value).text.trimAscii()
+    if (safe.isEmpty()) { "unavailable" } else { safe }
+}
+
+private func safeRuntimeBuildBinaryPath(raw: String): String {
+    let value = raw.trimAscii()
+    if (value.isEmpty()) { return "unavailable" }
+    let readable = try {
+        exists(Path(value))
+    } catch (_: Exception) {
+        false
+    }
+    if (!readable) { return "unavailable" }
+    safeRuntimeBuildField(value)
+}
+
+private func gcmRuntimeBuildInfoJson(info: GcmRuntimeBuildInfo): String {
+    "{\"pid\":${info.pid}," +
+        "\"cwd\":\"${jsonEscape(info.cwd)}\"," +
+        "\"binaryPath\":\"${jsonEscape(info.binaryPath)}\"," +
+        "\"version\":\"${jsonEscape(info.version)}\"," +
+        "\"buildTime\":\"${jsonEscape(info.buildTime)}\"," +
+        "\"gitCommit\":\"${jsonEscape(info.gitCommit)}\"}"
 }
 
 public func runGcmPluginLoop(context: GcmPluginContext): Int64 {

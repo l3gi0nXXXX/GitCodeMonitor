@@ -84,7 +84,8 @@ public func processWebhookBatch(
     nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds(),
     maxItems!: Int64 = 20,
     eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>,
-    ckbEventSinkSender!: ?HttpSender = None<HttpSender>
+    ckbEventSinkSender!: ?HttpSender = None<HttpSender>,
+    pluginStdioMode!: Bool = false
 ): WebhookBatchResult {
     if (!config.webhook.processor.enabled) {
         return WebhookBatchResult(true, "processor_disabled")
@@ -110,17 +111,29 @@ public func processWebhookBatch(
     var ignored: Int64 = 0
     var retried: Int64 = 0
     var dead: Int64 = 0
+    var queueTransitionFailed = false
+    var queueTransitionDiagnostic = ""
     for (delivery in claimed) {
         let payload = queue.loadPayload(delivery)
         if (!payload.ok) {
-            let _ = queue.markDeadLetter(delivery.deliveryId, payload.status)
-            dead++
+            let transition = queue.markDeadLetter(delivery.deliveryId, payload.status)
+            if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) {
+                dead++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
             continue
         }
         let parsed = parseGitCodeWebhookPayload(delivery.eventName, payload.payload)
         if (!parsed.ok) {
-            let _ = queue.markDeadLetter(delivery.deliveryId, parsed.errorKind)
-            dead++
+            let transition = queue.markDeadLetter(delivery.deliveryId, parsed.errorKind)
+            if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) {
+                dead++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
             continue
         }
         match (parsed.repositoryChanged) {
@@ -132,11 +145,21 @@ public func processWebhookBatch(
                 if (!config.ckbEventSink.enabled) {
                     let audit = ckbEventSinkAudit(event, "disabled", CkbEventSinkSendResult(true, "disabled"))
                     state.addAudit(audit)
-                    let _ = queue.markProcessed(delivery.deliveryId, event.eventId)
-                    processed++
+                    let transition = queue.markProcessed(delivery.deliveryId, event.eventId)
+                    if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
+                        processed++
+                    } else {
+                        queueTransitionFailed = true
+                        queueTransitionDiagnostic = transition.status
+                    }
                     continue
                 }
-                let sent = sendRepositoryChangedEvent(config.ckbEventSink, event, sender: ckbEventSinkSender)
+                let sent = if (ckbEventSinkCircuitIsOpen(config.ckbEventSink, state, nowMs)) {
+                    appendGcmRuntimeDiagnostic("ckb_event_sink_circuit_open", detail: "eventIdHash=${hashRawPayload(event.eventId)}")
+                    CkbEventSinkSendResult(false, "transient_failure", errorCode: "circuit_open", diagnostic: "circuit_open", method: "POST", path: CKB_EVENT_SINK_REPOSITORY_CHANGED_PATH)
+                } else {
+                    sendRepositoryChangedEvent(config.ckbEventSink, event, sender: ckbEventSinkSender, pluginStdioMode: pluginStdioMode)
+                }
                 let auditStatus = if (sent.ok) {
                     sent.status
                 } else if (sent.status == "transient_failure") {
@@ -146,23 +169,63 @@ public func processWebhookBatch(
                 }
                 state.addAudit(ckbEventSinkAudit(event, auditStatus, sent))
                 if (sent.ok) {
+                    ckbEventSinkCircuitRecordSuccess(state)
                     state.markSeen(event.eventId)
-                    let _ = queue.markProcessed(delivery.deliveryId, event.eventId)
-                    processed++
+                    let transition = queue.markProcessed(delivery.deliveryId, event.eventId)
+                    if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
+                        processed++
+                    } else {
+                        queueTransitionFailed = true
+                        queueTransitionDiagnostic = transition.status
+                    }
                 } else if (sent.status == "transient_failure" && config.ckbEventSink.retryTransient) {
-                    let _ = queue.markRetry(delivery.deliveryId, "ckb_event_sink_transient", nowMs + 60000)
-                    retried++
+                    if (sent.errorCode != "circuit_open") {
+                        ckbEventSinkCircuitRecordTransientFailure(config.ckbEventSink, state, nowMs)
+                    }
+                    if (delivery.attempts + 1 >= config.ckbEventSink.maxAttempts) {
+                        let transition = queue.markDeadLetter(delivery.deliveryId, if (sent.errorCode.isEmpty()) { "ckb_event_sink_transient_exhausted" } else { sent.errorCode })
+                        if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) {
+                            dead++
+                        } else {
+                            queueTransitionFailed = true
+                            queueTransitionDiagnostic = transition.status
+                        }
+                    } else {
+                        let retryAt = if (state.ckbEventSinkCircuitState == "open") {
+                            nowMs + config.ckbEventSink.probeAfterMs
+                        } else {
+                            ckbEventSinkNextRetryAt(nowMs, delivery.attempts, config.ckbEventSink)
+                        }
+                        let transition = queue.markRetry(delivery.deliveryId, "ckb_event_sink_transient", retryAt)
+                        if (recordWebhookQueueTransition("markRetry", delivery.deliveryId, transition)) {
+                            retried++
+                        } else {
+                            queueTransitionFailed = true
+                            queueTransitionDiagnostic = transition.status
+                        }
+                    }
                 } else {
-                    let _ = queue.markDeadLetter(delivery.deliveryId, if (sent.errorCode.isEmpty()) { "ckb_event_sink_permanent" } else { sent.errorCode })
-                    dead++
+                    ckbEventSinkCircuitRecordSuccess(state)
+                    let transition = queue.markDeadLetter(delivery.deliveryId, if (sent.errorCode.isEmpty()) { "ckb_event_sink_permanent" } else { sent.errorCode })
+                    if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) {
+                        dead++
+                    } else {
+                        queueTransitionFailed = true
+                        queueTransitionDiagnostic = transition.status
+                    }
                 }
                 continue
             case None => ()
         }
         if (parsed.ignored) {
             state.addAudit(AuditRecord(delivery.deliveryId, status: "webhook_ignored", reason: parsed.ignoreReason))
-            let _ = queue.markProcessed(delivery.deliveryId, "")
-            ignored++
+            let transition = queue.markProcessed(delivery.deliveryId, "")
+            if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
+                ignored++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
             continue
         }
         let root = try { JsonValue.fromStr(payload.payload).asObject() } catch (_: Exception) { JsonValue.fromStr("{}").asObject() }
@@ -174,8 +237,13 @@ public func processWebhookBatch(
             let legacyPart = if (recordOnly.matchedType == "email_domain" && config.authorPolicy.recordOnlyEmailDomains.size > 0) { ";legacy=corporate_author" } else { "" }
             audit.requestId = "scope=${recordOnly.matchedScope};type=${recordOnly.matchedType};valueHash=${recordOnly.matchedValueHash}${missingPart}${legacyPart}"
             state.addAudit(audit)
-            let _ = queue.markProcessed(delivery.deliveryId, parsed.event.id)
-            processed++
+            let transition = queue.markProcessed(delivery.deliveryId, parsed.event.id)
+            if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
+                processed++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
             continue
         }
         let echo = matchWebhookComment(
@@ -194,15 +262,25 @@ public func processWebhookBatch(
             audit.replyUrl = sanitizeWritebackReplyUrlForStorage(parsed.event.url)
             audit.writeDecision = echo.sourceEventId
             state.addAudit(audit)
-            let _ = queue.markProcessed(delivery.deliveryId, parsed.event.id)
-            processed++
+            let transition = queue.markProcessed(delivery.deliveryId, parsed.event.id)
+            if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
+                processed++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
             continue
         }
         let result = processRuntimeEvent(config, state, parsed.event, baselineMode: false)
         duplicates += result.duplicateEvents
         if (result.failedEvents > 0) {
-            let _ = queue.markRetry(delivery.deliveryId, "runtime_failed", nowMs + 60000)
-            retried++
+            let transition = queue.markRetry(delivery.deliveryId, "runtime_failed", nowMs + 60000)
+            if (recordWebhookQueueTransition("markRetry", delivery.deliveryId, transition)) {
+                retried++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
         } else {
             if (result.newEvents > 0) {
                 match (eventWriter) {
@@ -223,8 +301,13 @@ public func processWebhookBatch(
                     case None => ()
                 }
             }
-            let _ = queue.markProcessed(delivery.deliveryId, parsed.event.id)
-            processed++
+            let transition = queue.markProcessed(delivery.deliveryId, parsed.event.id)
+            if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
+                processed++
+            } else {
+                queueTransitionFailed = true
+                queueTransitionDiagnostic = transition.status
+            }
         }
     }
     let saveReason = if (claimed.size > 0 && processed > 0 && duplicates == processed && ignored == 0 && retried == 0 && dead == 0) {
@@ -233,10 +316,10 @@ public func processWebhookBatch(
         "batch_processed"
     }
     let saved = runtime.store.saveIfChanged(state, beforeVersion, reason: saveReason)
-    let ok = saved.saved || saved.skipped
+    let ok = (saved.saved || saved.skipped) && !queueTransitionFailed
     WebhookBatchResult(
         ok,
-        if (ok) { "ok" } else { saved.status },
+        if (queueTransitionFailed) { "queue_transition_failed" } else if (ok) { "ok" } else { saved.status },
         claimed: claimed.size,
         processed: processed,
         duplicates: duplicates,
@@ -248,8 +331,63 @@ public func processWebhookBatch(
         stateSaveStatus: saved.status,
         stateSaveDurationMs: saved.durationMs,
         stateSaveBytes: saved.bytes,
-        diagnostic: saved.diagnostic
+        diagnostic: if (queueTransitionFailed) { queueTransitionDiagnostic } else { saved.diagnostic }
     )
+}
+
+private func recordWebhookQueueTransition(action: String, deliveryId: String, result: WebhookQueueResult): Bool {
+    if (result.ok) { return true }
+    appendGcmRuntimeDiagnostic(
+        "webhook_queue_transition_failed",
+        detail: "action=${action.trimAscii()} status=${result.status} deliveryIdHash=${hashRawPayload(deliveryId)} diagnostic=${result.diagnostic}"
+    )
+    false
+}
+
+public func ckbEventSinkNextRetryAt(nowMs: Int64, attempts: Int64, config: CkbEventSinkConfig): Int64 {
+    var delay = config.initialRetryMs
+    var remaining = attempts
+    while (remaining > 0 && delay < config.maxRetryMs) {
+        if (delay > config.maxRetryMs / 2) {
+            delay = config.maxRetryMs
+        } else {
+            delay *= 2
+        }
+        remaining--
+    }
+    nowMs + if (delay > config.maxRetryMs) { config.maxRetryMs } else { delay }
+}
+
+private func ckbEventSinkCircuitIsOpen(config: CkbEventSinkConfig, state: MonitorState, nowMs: Int64): Bool {
+    if (state.ckbEventSinkCircuitState != "open") { return false }
+    let elapsed = if (nowMs >= state.ckbEventSinkCircuitOpenedAtMs) { nowMs - state.ckbEventSinkCircuitOpenedAtMs } else { 0 }
+    if (elapsed >= config.circuitOpenMs) {
+        state.ckbEventSinkCircuitState = "half_open"
+        state.touch()
+        appendGcmRuntimeDiagnostic("ckb_event_sink_circuit_probe", detail: "openedAtMs=${state.ckbEventSinkCircuitOpenedAtMs}")
+        return false
+    }
+    true
+}
+
+private func ckbEventSinkCircuitRecordSuccess(state: MonitorState): Unit {
+    if (state.ckbEventSinkCircuitState != "closed" || state.ckbEventSinkConsecutiveTransientFailures != 0 || state.ckbEventSinkCircuitOpenedAtMs != 0) {
+        state.ckbEventSinkCircuitState = "closed"
+        state.ckbEventSinkConsecutiveTransientFailures = 0
+        state.ckbEventSinkCircuitOpenedAtMs = 0
+        state.touch()
+        appendGcmRuntimeDiagnostic("ckb_event_sink_circuit_closed")
+    }
+}
+
+private func ckbEventSinkCircuitRecordTransientFailure(config: CkbEventSinkConfig, state: MonitorState, nowMs: Int64): Unit {
+    state.ckbEventSinkConsecutiveTransientFailures++
+    if (state.ckbEventSinkConsecutiveTransientFailures >= config.circuitBreakAfter) {
+        state.ckbEventSinkCircuitState = "open"
+        state.ckbEventSinkCircuitOpenedAtMs = nowMs
+        appendGcmRuntimeDiagnostic("ckb_event_sink_circuit_opened", detail: "failureCount=${state.ckbEventSinkConsecutiveTransientFailures}")
+    }
+    state.touch()
 }
 
 func repositoryChangedWithDeliveryId(event: GitCodeRepositoryChangedEvent, deliveryId: String): GitCodeRepositoryChangedEvent {

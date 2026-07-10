@@ -6,6 +6,15 @@ import std.time.*
 import std.unittest.testmacro.*
 import stdx.encoding.json.JsonValue
 
+private class ThrowingWebhookCkbSender <: HttpSender {
+    public let requests = ArrayList<HttpRequestSpec>()
+    public init() {}
+    public func send(request: HttpRequestSpec): HttpResponseSpec {
+        requests.add(request)
+        throw Exception("ckb timeout token=secret /Users/alice/.metis 中文🚀")
+    }
+}
+
 @Test
 public class GitCodeWebhookETest {
     private func tempDir(name: String): Path {
@@ -268,11 +277,14 @@ public class GitCodeWebhookETest {
 
         let malformed = handleWebhookHttpServerRequest(config, queue, convertWebhookHttpRequest("POST", "/webhooks/gitcode/main", headers, "{".toArray(), "198.51.100.19"))
         let empty = handleWebhookHttpServerRequest(config, queue, convertWebhookHttpRequest("POST", "/webhooks/gitcode/main", headers, Array<Byte>(), "198.51.100.20"))
+        let binary = handleWebhookHttpServerRequest(config, queue, convertWebhookHttpRequest("POST", "/webhooks/gitcode/main", headers, Array<Byte>(2, repeat: 255), "198.51.100.21"))
 
         @Expect(malformed.statusCode, 400)
         @Expect(malformed.body, "malformed_json")
         @Expect(empty.statusCode, 400)
         @Expect(empty.body, "empty_body")
+        @Expect(binary.statusCode, 400)
+        @Expect(binary.body, "payload is not utf8 json")
         @Expect(queue.countByStatus("pending"), 0)
         @Expect(queue.countByStatus("processed"), 0)
         @Expect(queue.countByStatus("dead-letter"), 0)
@@ -531,6 +543,155 @@ public class GitCodeWebhookETest {
         @Expect(queue.countByStatus("processed"), 0)
         @Expect(auditContains(state, "ckb_event_sink", reason: "retryable_failed"), true)
         @Expect(state.audit[state.audit.size - 1].ckbEventStatus, "retryable_failed")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func processorKeepsRunningWhenCkbSinkThrowsAndRetries(): Unit {
+        // T0-U2, T1-N1
+        let dir = tempDir("gcm1-ckb-throws")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890", retryTransient: true)
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-throws", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        let ckbSender = ThrowingWebhookCkbSender()
+
+        let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, eventWriter: Some<GcmPluginStdioWriter>(writer), ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.ok, true)
+        @Expect(result.retried, 1)
+        @Expect(result.deadLettered, 0)
+        @Expect(queue.countByStatus("pending"), 1)
+        @Expect(ckbSender.requests.size, 1)
+        @Expect(sink.lines.size, 0)
+        @Expect(auditContains(state, "ckb_event_sink", reason: "retryable_failed"), true)
+        @Expect(state.audit[state.audit.size - 1].ckbEventErrorCode, "transport_exception")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func ckbRetryMaxAttemptsCircuitBreakerAndProbeClose(): Unit {
+        // T2-U2, T2-U3, T2-P1, T2-N1
+        let dir = tempDir("gcm1-ckb-circuit")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(
+            enabled: true,
+            endpoint: "http://127.0.0.1:18890",
+            initialRetryMs: 1000,
+            maxRetryMs: 4000,
+            maxAttempts: 3,
+            circuitBreakAfter: 2,
+            circuitOpenMs: 5000,
+            probeAfterMs: 2000,
+            retryTransient: true
+        )
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let ckbSender = FakeHttpSender()
+        ckbSender.enqueue(HttpResponseSpec(599, body: "transport_error: timeout 中文🚀"))
+        ckbSender.enqueue(HttpResponseSpec(599, body: "transport_error: timeout again"))
+        ckbSender.enqueue(HttpResponseSpec(202, body: "{\"ok\":true,\"data\":{\"status\":\"accepted\",\"requestId\":\"probe-ok\"}}"))
+
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("circuit-1", "main", "Merge Request Hook", 1000, "payload-1", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let first = processWebhookBatch(config, runtime, state, queue, nowMs: 10000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+        @Expect(first.retried, 1)
+        @Expect(state.ckbEventSinkCircuitState, "closed")
+        @Expect(queue.loadDelivery("circuit-1").getOrThrow().nextAttemptAtMs, 11000)
+
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("circuit-2", "main", "Merge Request Hook", 1001, "payload-2", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload(prNumber: "10").toArray()).ok, true)
+        let second = processWebhookBatch(config, runtime, state, queue, nowMs: 12000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+        @Expect(second.retried, 1)
+        @Expect(state.ckbEventSinkCircuitState, "open")
+        @Expect(state.ckbEventSinkConsecutiveTransientFailures, 2)
+
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("circuit-3", "main", "Merge Request Hook", 1002, "payload-3", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload(prNumber: "11").toArray()).ok, true)
+        let skipped = processWebhookBatch(config, runtime, state, queue, nowMs: 13000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+        @Expect(skipped.retried, 1)
+        @Expect(ckbSender.requests.size, 2)
+        @Expect(queue.loadDelivery("circuit-3").getOrThrow().nextAttemptAtMs, 15000)
+        @Expect(state.audit[state.audit.size - 1].ckbEventErrorCode, "circuit_open")
+
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("circuit-4", "main", "Merge Request Hook", 1003, "payload-4", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload(prNumber: "12").toArray()).ok, true)
+        let probe = processWebhookBatch(config, runtime, state, queue, nowMs: 18000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+        @Expect(probe.processed, 1)
+        @Expect(ckbSender.requests.size, 3)
+        @Expect(state.ckbEventSinkCircuitState, "closed")
+        @Expect(state.ckbEventSinkConsecutiveTransientFailures, 0)
+
+        let deadConfig = enabledConfig(dir.join("dead-queue").toString())
+        deadConfig.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890", maxAttempts: 2, retryTransient: true)
+        let deadQueue = WebhookQueue(deadConfig.webhook.queueDir)
+        @Expect(deadQueue.enqueue(GitCodeWebhookDelivery("ckb-dead", "main", "Merge Request Hook", 2000, "payload-dead", "", "pending", 1, "", 0, "ip-hash"), mrMergePayload(prNumber: "13").toArray()).ok, true)
+        let deadSender = FakeHttpSender()
+        deadSender.nextResponse = HttpResponseSpec(599, body: "transport_error: timeout")
+        let deadResult = processWebhookBatch(deadConfig, RuntimeContainer(deadConfig), MonitorState(), deadQueue, nowMs: 20000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(deadSender))
+        @Expect(deadResult.deadLettered, 1)
+        @Expect(deadQueue.countByStatus("dead-letter"), 1)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func queueTransitionFailureDoesNotEscapeProcessor(): Unit {
+        // T2-B1, T3-N1
+        let dir = tempDir("gcm1-queue-transition-failed")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890")
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(GitCodeWebhookDelivery("queue-transition", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let processedDir = Path(queue.statusPath("processed", "queue-transition")).parent
+        try { remove(processedDir, recursive: true) } catch (_: Exception) { () }
+        File.writeTo(processedDir, "not-a-directory".toArray())
+        let ckbSender = FakeHttpSender()
+        ckbSender.nextResponse = HttpResponseSpec(202, body: "{\"ok\":true,\"data\":{\"status\":\"accepted\"}}")
+
+        let result = processWebhookBatch(config, RuntimeContainer(config), MonitorState(), queue, nowMs: 2000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
+
+        @Expect(result.ok, false)
+        @Expect(result.status, "queue_transition_failed")
+        @Expect(result.processed, 0)
+
+        let retryQueue = WebhookQueue(dir.join("retry-queue").toString())
+        @Expect(retryQueue.enqueue(GitCodeWebhookDelivery("retry-transition", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let retryClaimed = retryQueue.claim(2000, 1)
+        let pendingDir = Path(retryQueue.statusPath("pending", "retry-transition")).parent
+        try { remove(pendingDir, recursive: true) } catch (_: Exception) { () }
+        File.writeTo(pendingDir, "not-a-directory".toArray())
+        @Expect(retryQueue.markRetry(retryClaimed[0].deliveryId, "ckb_event_sink_transient", 3000).status, "queue_transition_failed")
+
+        let deadQueue = WebhookQueue(dir.join("dead-queue").toString())
+        @Expect(deadQueue.enqueue(GitCodeWebhookDelivery("dead-transition", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
+        let deadClaimed = deadQueue.claim(2000, 1)
+        let deadDir = Path(deadQueue.statusPath("dead-letter", "dead-transition")).parent
+        try { remove(deadDir, recursive: true) } catch (_: Exception) { () }
+        File.writeTo(deadDir, "not-a-directory".toArray())
+        @Expect(deadQueue.markDeadLetter(deadClaimed[0].deliveryId, "invalid_json").status, "queue_transition_failed")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func processorLoopTickExceptionDegradesAndContinues(): Unit {
+        // T3-U3
+        let dir = tempDir("gcm1-processor-loop-exception")
+        let badParent = dir.join("queue-parent-file")
+        File.writeTo(badParent, "not-a-directory".toArray())
+        let config = enabledConfig(badParent.join("queue").toString())
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let loop = WebhookProcessorLoopRuntime(config, runtime, state, queue, idleSleepMs: 1, failureSleepMs: 7)
+
+        let ticked = loop.tick(nowMs: 2000)
+
+        @Expect(ticked.result.ok, false)
+        @Expect(ticked.result.status, "processor_loop_exception")
+        @Expect(ticked.sleepMs, 7)
+        @Expect(loop.snapshot().processorStatus, "degraded")
+        @Expect(loop.snapshot().lastError, "processor_loop_exception")
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
     }
 
