@@ -88,6 +88,7 @@ public class WebhookProcessorLoopRuntime {
     private let pluginStdioMode: Bool
     private let beforeTickForTest: ?() -> Unit
     private let beforeExternalEffectForTest: ?() -> Unit
+    private let ckbEventSinkSender: ?HttpSender
     private let lock = Mutex()
     private let settledCondition: Condition
     private let effectCondition: Condition
@@ -125,7 +126,8 @@ public class WebhookProcessorLoopRuntime {
         workYieldMs!: Int64 = 1,
         pluginStdioMode!: Bool = false,
         beforeTickForTest!: ?() -> Unit = None<() -> Unit>,
-        beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>
+        beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>,
+        ckbEventSinkSender!: ?HttpSender = None<HttpSender>
     ) {
         this.config = config
         this.runtime = runtime
@@ -138,6 +140,7 @@ public class WebhookProcessorLoopRuntime {
         this.pluginStdioMode = pluginStdioMode
         this.beforeTickForTest = beforeTickForTest
         this.beforeExternalEffectForTest = beforeExternalEffectForTest
+        this.ckbEventSinkSender = ckbEventSinkSender
         synchronized(this.lock) {
             this.settledCondition = this.lock.condition()
             this.effectCondition = this.lock.condition()
@@ -187,10 +190,12 @@ public class WebhookProcessorLoopRuntime {
             }
         }
         let settled = synchronized(this.lock) {
-            let _ = this.settledCondition.waitUntil(
-                { => (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0 },
-                timeout: Duration.millisecond * boundedTimeout
-            )
+            if (boundedTimeout > 0) {
+                let _ = this.settledCondition.waitUntil(
+                    { => (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0 },
+                    timeout: Duration.millisecond * boundedTimeout
+                )
+            }
             (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0
         }
         synchronized(this.lock) {
@@ -225,6 +230,7 @@ public class WebhookProcessorLoopRuntime {
                 nowMs: nowMs,
                 maxItems: this.config.webhook.processor.maxBatchSize,
                 eventWriter: eventWriter,
+                ckbEventSinkSender: this.ckbEventSinkSender,
                 pluginStdioMode: this.pluginStdioMode,
                 effectAcquire: effectAcquire,
                 effectValid: effectValid,

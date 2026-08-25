@@ -189,8 +189,8 @@ public class GitCodeWebhookETest {
         let queueDir = dir.join("queue").toString()
         let configPath = writeConfig(dir, "{" +
             "\"monitor\":{\"statePath\":\"${dir.join("state.json").toString()}\"}," +
-            "\"gitcode\":{\"token\":\"gitcode-secret\",\"webhook\":{\"enabled\":true,\"bindHost\":\"0.0.0.0\",\"port\":18081,\"publicBaseUrl\":\"https://gcm.example.com/\",\"queueDir\":\"${queueDir}\",\"maxBodyBytes\":2048,\"endpoints\":[{\"id\":\"main\",\"path\":\"/webhooks/gitcode/main\",\"token\":\"receiver-token\",\"signatureSecret\":\"signature-secret\",\"allowedEvents\":[\"Merge Request Hook\",\"Issue Hook\"]}]}}" +
-        "}")
+                "\"gitcode\":{\"token\":\"gitcode-secret\",\"webhook\":{\"enabled\":true,\"bindHost\":\"0.0.0.0\",\"port\":18081,\"publicBaseUrl\":\"https://gcm.example.com/\",\"queueDir\":\"${queueDir}\",\"maxBodyBytes\":2048,\"endpoints\":[{\"id\":\"main\",\"path\":\"/webhooks/gitcode/main\",\"token\":\"receiver-token\",\"signatureSecret\":\"signature-secret\",\"allowedEvents\":[\"Merge Request Hook\",\"Issue Hook\"]}]}}" +
+                "}")
         let config = loadConfig(path: configPath)
         @Expect(config.webhook.enabled, true)
         @Expect(config.webhook.port, 18081)
@@ -210,35 +210,47 @@ public class GitCodeWebhookETest {
         let dir = tempDir("gcm-webhook-receiver")
         let config = enabledConfig(dir.join("queue").toString())
         let queue = WebhookQueue(config.webhook.queueDir)
-        let ok = handleGitCodeWebhookRequest(config, WebhookHttpRequest(
-            "POST",
-            "/webhooks/gitcode/main",
+        let ok = handleGitCodeWebhookRequest(
+            config,
+            WebhookHttpRequest(
+                "POST",
+                "/webhooks/gitcode/main",
             [("Content-Type", "application/json"), ("X-GitCode-Token", "token-secret"), ("X-GitCode-Event", "Merge Request Hook"), ("X-GitCode-Delivery", "delivery/../71")],
-            mrPayload().toArray(),
-            "203.0.113.1"
-        ), queue)
+                mrPayload().toArray(),
+                "203.0.113.1"
+            ),
+            queue
+        )
         @Expect(ok.statusCode, 202)
         @Expect(ok.body.contains("accepted"), true)
         @Expect(queue.countByStatus("pending"), 1)
         @Expect(queue.countByStatus("processing"), 0)
 
-        let badToken = handleGitCodeWebhookRequest(config, WebhookHttpRequest(
-            "POST",
-            "/webhooks/gitcode/main",
+        let badToken = handleGitCodeWebhookRequest(
+            config,
+            WebhookHttpRequest(
+                "POST",
+                "/webhooks/gitcode/main",
             [("Content-Type", "application/json"), ("X-GitCode-Token", "wrong"), ("X-GitCode-Event", "Merge Request Hook")],
-            mrPayload().toArray(),
-            "203.0.113.2"
-        ), queue)
+                mrPayload().toArray(),
+                "203.0.113.2"
+            ),
+            queue
+        )
         @Expect(badToken.statusCode, 401)
         @Expect(queue.countByStatus("pending"), 1)
 
-        let tooLarge = handleGitCodeWebhookRequest(config, WebhookHttpRequest(
-            "POST",
-            "/webhooks/gitcode/main",
+        let tooLarge = handleGitCodeWebhookRequest(
+            config,
+            WebhookHttpRequest(
+                "POST",
+                "/webhooks/gitcode/main",
             [("Content-Type", "application/json"), ("X-GitCode-Token", "token-secret"), ("X-GitCode-Event", "Merge Request Hook")],
-            Array<Byte>(4097, repeat: 120),
-            "203.0.113.3"
-        ), queue)
+                Array<Byte>(4097, repeat: 120),
+                "203.0.113.3"
+            ),
+            queue
+        )
         @Expect(tooLarge.statusCode, 413)
         @Expect(tooLarge.body.contains("{\""), false)
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
@@ -286,13 +298,17 @@ public class GitCodeWebhookETest {
         let queue = WebhookQueue(config.webhook.queueDir)
         let beforePending = queue.countByStatus("pending")
 
-        let response = handleWebhookHttpServerRequest(config, queue, convertWebhookHttpRequest(
-            "POST",
-            "/webhooks/gitcode/main",
+        let response = handleWebhookHttpServerRequest(
+            config,
+            queue,
+            convertWebhookHttpRequest(
+                "POST",
+                "/webhooks/gitcode/main",
             [("Content-Type", "application/json"), ("X-GitCode-Token", "token-secret"), ("X-GitCode-Event", "Merge Request Hook"), ("Content-Length", "4097")],
-            Array<Byte>(4097, repeat: 120),
-            "198.51.100.18"
-        ))
+                Array<Byte>(4097, repeat: 120),
+                "198.51.100.18"
+            )
+        )
 
         @Expect(response.statusCode, 413)
         @Expect(response.body, "payload_too_large")
@@ -630,7 +646,8 @@ public class GitCodeWebhookETest {
         let ckbSender = FakeHttpSender()
         ckbSender.enqueue(HttpResponseSpec(599, body: "transport_error: timeout 中文🚀"))
         ckbSender.enqueue(HttpResponseSpec(599, body: "transport_error: timeout again"))
-        ckbSender.enqueue(HttpResponseSpec(202, body: "{\"ok\":true,\"data\":{\"status\":\"accepted\",\"requestId\":\"probe-ok\"}}"))
+        ckbSender.enqueue(
+            HttpResponseSpec(202, body: "{\"ok\":true,\"data\":{\"status\":\"accepted\",\"requestId\":\"probe-ok\"}}"))
 
         @Expect(queue.enqueue(GitCodeWebhookDelivery("circuit-1", "main", "Merge Request Hook", 1000, "payload-1", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
         let first = processWebhookBatch(config, runtime, state, queue, nowMs: 10000, maxItems: 1, ckbEventSinkSender: Some<HttpSender>(ckbSender))
@@ -924,13 +941,17 @@ public class GitCodeWebhookETest {
         let dir = tempDir("gcm-webhook-bad-token-no-side-effects")
         let config = enabledConfig(dir.join("queue").toString())
         let queue = WebhookQueue(config.webhook.queueDir)
-        let response = handleGitCodeWebhookRequest(config, WebhookHttpRequest(
-            "POST",
-            "/webhooks/gitcode/main",
+        let response = handleGitCodeWebhookRequest(
+            config,
+            WebhookHttpRequest(
+                "POST",
+                "/webhooks/gitcode/main",
             [("Content-Type", "application/json"), ("X-GitCode-Token", "wrong"), ("X-GitCode-Event", "Merge Request Hook")],
-            mrPayload().toArray(),
-            "203.0.113.22"
-        ), queue)
+                mrPayload().toArray(),
+                "203.0.113.22"
+            ),
+            queue
+        )
 
         @Expect(response.statusCode, 401)
         @Expect(queue.countByStatus("pending"), 0)
@@ -1182,7 +1203,7 @@ public class GitCodeWebhookETest {
             processor: config.webhook.processor
         )
         let server = WebhookHttpServerRuntime(config, WebhookQueue(config.webhook.queueDir))
-        let futures = ArrayList<Future<Bool>>()
+        let futures = ArrayList<Future<String>>()
         try {
             @Expect(server.start().ok, true)
             @Expect(gcmWebhookWaitUntil({ =>
@@ -1190,54 +1211,118 @@ public class GitCodeWebhookETest {
                     CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300)).statusCode == 200
                 } catch (_: Exception) { false }
             }), true)
-            for (i in 0..32) {
-                futures.add(spawn {
-                    try {
-                        let response = if (i % 2 == 0) {
-                            CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300))
-                        } else {
-                            CurlHttpSender().send(HttpRequestSpec(
-                                "POST",
-                                "http://127.0.0.1:${port}/webhooks/gitcode/main",
-                                headers: [
-                                    ("Content-Type", "application/json"),
-                                    ("X-GitCode-Token", "token-secret"),
-                                    ("X-GitCode-Event", "Merge Request Hook"),
-                                    ("X-GitCode-Delivery", "s1-b1-${i}")
-                                ],
-                                body: mrPayload(),
-                                timeoutMs: 300
-                            ))
+            var healthSucceeded: Int64 = 0
+            var webhookSucceeded: Int64 = 0
+            var healthContractFailures: Int64 = 0
+            var webhookUnavailable: Int64 = 0
+            var webhookContractFailures: Int64 = 0
+            var transportErrors: Int64 = 0
+            for (batch in 0..8) {
+                let batchFutures = ArrayList<Future<String>>()
+                for (offset in 0..4) {
+                    let i = batch * 4 + offset
+                    let future = spawn {
+                        try {
+                            let isHealth = i % 2 == 0
+                            let response = if (isHealth) {
+                                CurlHttpSender().send(
+                                    HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 500))
+                            } else {
+                                CurlHttpSender().send(
+                                    HttpRequestSpec(
+                                        "POST",
+                                        "http://127.0.0.1:${port}/webhooks/gitcode/main",
+                                        headers: [
+                                            ("Content-Type", "application/json"),
+                                            ("X-GitCode-Token", "token-secret"),
+                                            ("X-GitCode-Event", "Merge Request Hook"),
+                                            ("X-GitCode-Delivery", "s1-b1-${i}")
+                                        ],
+                                        body: mrPayload(),
+                                        timeoutMs: 500
+                                    )
+                                )
+                            }
+                            if (response.statusCode == 598 || response.statusCode == 599) {
+                                "transport_error"
+                            } else if (isHealth && response.statusCode == 200) {
+                                "health_ok"
+                            } else if (!isHealth && response.statusCode == 202) {
+                                "webhook_ok"
+                            } else if (!isHealth && response.statusCode == 503) {
+                                "webhook_unavailable"
+                            } else if (isHealth) {
+                                "health_contract_error"
+                            } else {
+                                "webhook_contract_error"
+                            }
+                        } catch (_: Exception) {
+                            "transport_error"
                         }
-                        response.statusCode == 200 || response.statusCode == 202
-                    } catch (_: Exception) {
-                        true
                     }
-                })
+                    futures.add(future)
+                    batchFutures.add(future)
+                }
+                for (future in batchFutures) {
+                    let classification = try {
+                        future.get(Duration.second)
+                    } catch (_: Exception) {
+                        "transport_error"
+                    }
+                    if (classification == "health_ok") {
+                        healthSucceeded++
+                    } else if (classification == "webhook_ok") {
+                        webhookSucceeded++
+                    } else if (classification == "health_contract_error") {
+                        healthContractFailures++
+                    } else if (classification == "webhook_unavailable") {
+                        webhookUnavailable++
+                    } else if (classification == "webhook_contract_error") {
+                        webhookContractFailures++
+                    } else {
+                        transportErrors++
+                    }
+                }
             }
-            sleep(Duration.millisecond * 10)
+            @Expect(healthSucceeded, 16)
+            @Expect(webhookSucceeded, 16)
+            @Expect(healthContractFailures, 0)
+            @Expect(webhookUnavailable, 0)
+            @Expect(webhookContractFailures, 0)
+            @Expect(transportErrors, 0)
             let first = server.stop(timeoutMs: 500)
             let second = server.stop(timeoutMs: 500)
             @Expect(first.serverClosed, true)
             @Expect(first.status == "stopped" || first.status == "worker_stop_timeout", true)
             @Expect(second.serverClosed, true)
             @Expect(second.status, "already_stopped")
-            @Expect(gcmWebhookWaitUntil({ =>
+            var postCloseNon2xx: Int64 = 0
+            var postCloseTransportClosed: Int64 = 0
+            var postCloseUnexpected2xx: Int64 = 0
+            for (_ in 0..8) {
                 try {
-                    CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300)).statusCode != 200
-                } catch (_: Exception) { true }
-            }, timeoutMs: 500), true)
-            var settled: Int64 = 0
-            for (future in futures) {
-                try { let _ = future.get(Duration.second); settled++ } catch (_: Exception) { settled++ }
+                    let response = CurlHttpSender().send(
+                        HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 100))
+                    if (response.statusCode >= 200 && response.statusCode < 300) {
+                        postCloseUnexpected2xx++
+                    } else {
+                        postCloseNon2xx++
+                    }
+                } catch (_: Exception) {
+                    postCloseTransportClosed++
+                }
             }
-            @Expect(settled, 32)
+            @Expect(postCloseNon2xx + postCloseTransportClosed, 8)
+            @Expect(postCloseUnexpected2xx, 0)
             @Expect(server.snapshot().activeRequestCount, 0)
         } finally {
             let _ = server.stop(timeoutMs: 500)
             for (future in futures) {
-                future.cancel()
-                try { let _ = future.get(Duration.millisecond * 500) } catch (_: Exception) { () }
+                try {
+                    let _ = future.get(Duration.millisecond * 500)
+                } catch (_: Exception) {
+                    ()
+                }
             }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
@@ -1263,25 +1348,20 @@ public class GitCodeWebhookETest {
             state,
             queue,
             idleSleepMs: 1,
-            beforeExternalEffectForTest: Some<() -> Unit>({ => latch.block() })
+            beforeExternalEffectForTest: Some<() -> Unit>({=> latch.block()})
         )
         let listener = WebhookHttpServerRuntime(config, queue)
-        let lifecycle = GcmPluginRuntimeLifecycle()
         let leasePath = dir.join("lease.json").toString()
         let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s2-b1", 811, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
         let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease)
+        let instance = GcmPluginRuntimeInstance(runtime, state, Some<String>(leasePath),
+            Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat), loop, listener)
         try {
             @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
             loop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
             @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
             let timedOut = shutdownGcmPluginRuntime(
-                runtime,
-                state,
-                Some<String>(leasePath),
-                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
-                loop,
-                listener,
-                lifecycle,
+                instance,
                 reason: "blocked_dispatch",
                 timeoutMs: 20
             )
@@ -1293,13 +1373,7 @@ public class GitCodeWebhookETest {
             @Expect(readGcmPluginLease(leasePath).lease.state, "running")
             latch.release()
             let settled = shutdownGcmPluginRuntime(
-                runtime,
-                state,
-                Some<String>(leasePath),
-                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
-                loop,
-                listener,
-                lifecycle,
+                instance,
                 reason: "blocked_dispatch_retry",
                 timeoutMs: 1000
             )
@@ -1316,6 +1390,90 @@ public class GitCodeWebhookETest {
             let _ = heartbeat.stop(timeoutMs: 500)
             let _ = loop.stop(timeoutMs: 500)
             let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2B1ProcessorDeadlineMinusOneZeroAndPlusOneRemainBounded(): Unit {
+        for (timeoutMs in [-1, 0, 1]) {
+            let dir = tempDir("gcm-s2-b1-processor-boundary-${timeoutMs}")
+            let config = enabledConfig(dir.join("queue").toString())
+            let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+            let state = MonitorState()
+            let queue = WebhookQueue(config.webhook.queueDir)
+            let latch = GcmWebhookShutdownLatch()
+            let loop = WebhookProcessorLoopRuntime(
+                config,
+                runtime,
+                state,
+                queue,
+                idleSleepMs: 1,
+                beforeTickForTest: Some<() -> Unit>({=> latch.block()})
+            )
+            try {
+                loop.start()
+                @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
+                let started = MonoTime.now()
+                let timedOut = loop.stop(timeoutMs: timeoutMs)
+                @Expect(timedOut.ok, false)
+                @Expect(timedOut.status, "processor_stop_timeout")
+                @Expect(timedOut.workerSettled, false)
+                @Expect((MonoTime.now() - started).toMilliseconds() < 200, true)
+                latch.release()
+                let settled = loop.stop(timeoutMs: 500)
+                @Expect(settled.ok, true)
+                @Expect(settled.workerSettled, true)
+            } finally {
+                latch.release()
+                let _ = loop.stop(timeoutMs: 500)
+                try {
+                    remove(dir, recursive: true)
+                } catch (_: Exception) {
+                    ()
+                }
+            }
+        }
+    }
+
+    @TestCase
+    public func s2B1ProcessorStopFencesCkbSendAfterPermitAcquisition(): Unit {
+        let dir = tempDir("gcm-s2-b1-ckb-permit-fence")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.ckbEventSink = CkbEventSinkConfig(enabled: true, endpoint: "http://127.0.0.1:18890")
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(
+            GitCodeWebhookDelivery("s2-b1-ckb", "main", "Merge Request Hook", 1000, "payload-s2-b1-ckb", "", "pending", 0, "", 0, "ip-hash"),
+            mrMergePayload(prNumber: "93").toArray()
+        ).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let sender = FakeHttpSender()
+        sender.nextResponse = HttpResponseSpec(202, body: "{\"ok\":true,\"data\":{\"status\":\"accepted\"}}")
+        let latch = GcmWebhookShutdownLatch()
+        let loop = WebhookProcessorLoopRuntime(
+            config,
+            runtime,
+            state,
+            queue,
+            idleSleepMs: 1,
+            beforeExternalEffectForTest: Some<() -> Unit>({=> latch.block()}),
+            ckbEventSinkSender: Some<HttpSender>(sender)
+        )
+        try {
+            loop.start()
+            @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
+            let timedOut = loop.stop(timeoutMs: 20)
+            @Expect(timedOut.ok, false)
+            @Expect(timedOut.status, "processor_stop_timeout")
+            @Expect(sender.requests.size, 0)
+            latch.release()
+            let settled = loop.stop(timeoutMs: 500)
+            @Expect(settled.ok, true)
+            @Expect(sender.requests.size, 0)
+        } finally {
+            latch.release()
+            let _ = loop.stop(timeoutMs: 500)
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
     }
@@ -1344,6 +1502,8 @@ public class GitCodeWebhookETest {
         let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, oldLease, intervalMs: 5)
         let listener = WebhookHttpServerRuntime(config, queue)
         let loop = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        let instance = GcmPluginRuntimeInstance(runtime, state, Some<String>(leasePath),
+            Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat), loop, listener)
         var restartedHeartbeat = None<GcmPluginLeaseHeartbeatRuntime>
         var restartedLoop = None<WebhookProcessorLoopRuntime>
         var restartedListener = None<WebhookHttpServerRuntime>
@@ -1351,13 +1511,7 @@ public class GitCodeWebhookETest {
             @Expect(writeGcmPluginLease(leasePath, oldLease).ok, true)
             heartbeat.start()
             let stopped = shutdownGcmPluginRuntime(
-                runtime,
-                state,
-                Some<String>(leasePath),
-                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
-                loop,
-                listener,
-                GcmPluginRuntimeLifecycle(),
+                instance,
                 reason: "s2_p1_restart",
                 timeoutMs: 2000
             )
@@ -1377,6 +1531,14 @@ public class GitCodeWebhookETest {
             let newHeartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, replacement, intervalMs: 5)
             let newLoop = WebhookProcessorLoopRuntime(config, restartedRuntime, restartedState, queue, idleSleepMs: 1)
             let newListener = WebhookHttpServerRuntime(config, queue)
+            let restartedInstance = GcmPluginRuntimeInstance(
+                restartedRuntime,
+                restartedState,
+                Some<String>(leasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(newHeartbeat),
+                newLoop,
+                newListener
+            )
             restartedHeartbeat = Some<GcmPluginLeaseHeartbeatRuntime>(newHeartbeat)
             restartedLoop = Some<WebhookProcessorLoopRuntime>(newLoop)
             restartedListener = Some<WebhookHttpServerRuntime>(newListener)
@@ -1390,13 +1552,7 @@ public class GitCodeWebhookETest {
             @Expect(runningLease.pid, 702)
             @Expect(runningLease.state, "running")
             let restartedStopped = shutdownGcmPluginRuntime(
-                restartedRuntime,
-                restartedState,
-                Some<String>(leasePath),
-                Some<GcmPluginLeaseHeartbeatRuntime>(newHeartbeat),
-                newLoop,
-                newListener,
-                GcmPluginRuntimeLifecycle(),
+                restartedInstance,
                 reason: "s2_p1_restarted_stop",
                 timeoutMs: 2000
             )
@@ -1430,13 +1586,17 @@ public class GitCodeWebhookETest {
         let dir = tempDir("gcm-webhook-p8-e2e")
         let config = enabledConfig(dir.join("queue").toString())
         let queue = WebhookQueue(config.webhook.queueDir)
-        let response = handleWebhookHttpServerRequest(config, queue, convertWebhookHttpRequest(
-            "POST",
-            "/webhooks/gitcode/main",
+        let response = handleWebhookHttpServerRequest(
+            config,
+            queue,
+            convertWebhookHttpRequest(
+                "POST",
+                "/webhooks/gitcode/main",
             [("Content-Type", "application/json"), ("X-GitCode-Token", "token-secret"), ("X-GitCode-Event", "Merge Request Hook"), ("X-GitCode-Delivery", "p8-e2e")],
-            mrPayload().toArray(),
-            "198.51.100.21"
-        ))
+                mrPayload().toArray(),
+                "198.51.100.21"
+            )
+        )
         @Expect(response.statusCode, 202)
         @Expect(queue.countByStatus("pending"), 1)
         let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
@@ -1518,8 +1678,12 @@ public class GitCodeWebhookETest {
         let runningPayload = webhookStatusPayload(
             running,
             runningQueue,
-            listenerSnapshot: Some<WebhookHttpServerSnapshot>(WebhookHttpServerSnapshot("listening", bind: "127.0.0.1:18080", lastResponseStatus: 202, lastRequestDurationMs: 3, healthzCount: 2, activeRequestCount: 0)),
-            processorSnapshot: Some<WebhookProcessorLoopSnapshot>(WebhookProcessorLoopSnapshot("running", lastBatchClaimed: 1, lastStateSaveStatus: "saved", lastStateSaveDurationMs: 4, lastStateSaveBytes: 512))
+            listenerSnapshot: Some<WebhookHttpServerSnapshot>(
+                WebhookHttpServerSnapshot("listening", bind: "127.0.0.1:18080", lastResponseStatus: 202,
+                    lastRequestDurationMs: 3, healthzCount: 2, activeRequestCount: 0)),
+            processorSnapshot: Some<WebhookProcessorLoopSnapshot>(
+                WebhookProcessorLoopSnapshot("running", lastBatchClaimed: 1, lastStateSaveStatus: "saved",
+                    lastStateSaveDurationMs: 4, lastStateSaveBytes: 512))
         )
         @Expect(runningPayload.contains("\"receiver\":\"running\""), true)
         @Expect(runningPayload.contains("\"listenerStatus\":\"listening\""), true)
@@ -1572,8 +1736,13 @@ public class GitCodeWebhookETest {
         let payload = webhookStatusPayload(
             config,
             queue,
-            listenerSnapshot: Some<WebhookHttpServerSnapshot>(WebhookHttpServerSnapshot("listening", bind: "127.0.0.1:18080", lastResponseStatus: 202, lastRequestDurationMs: 5, healthzCount: 3, activeRequestCount: 1)),
-            processorSnapshot: Some<WebhookProcessorLoopSnapshot>(WebhookProcessorLoopSnapshot("running", lastBatchClaimed: 2, lastBatchProcessed: 1, lastStateSaveStatus: "skipped_duplicate_only", lastStateSaveSkipped: true, lastStateSaveDurationMs: 0, lastStateSaveBytes: 0))
+            listenerSnapshot: Some<WebhookHttpServerSnapshot>(
+                WebhookHttpServerSnapshot("listening", bind: "127.0.0.1:18080", lastResponseStatus: 202,
+                    lastRequestDurationMs: 5, healthzCount: 3, activeRequestCount: 1)),
+            processorSnapshot: Some<WebhookProcessorLoopSnapshot>(
+                WebhookProcessorLoopSnapshot("running", lastBatchClaimed: 2, lastBatchProcessed: 1,
+                    lastStateSaveStatus: "skipped_duplicate_only", lastStateSaveSkipped: true,
+                    lastStateSaveDurationMs: 0, lastStateSaveBytes: 0))
         )
 
         @Expect(payload.contains("\"receiverHealth\""), true)
@@ -1657,7 +1826,7 @@ public class GitCodeWebhookETest {
             "\"project\":{\"path_with_namespace\":\"Cangjie/cangjie_tools\"}," +
             "\"object_attributes\":{\"iid\":71,\"action\":\"${action}\",\"title\":\"[Bug]: parser\",\"description\":\"${body}\",\"url\":\"https://gitcode.com/Cangjie/cangjie_tools/issues/71\"}," +
             "\"user\":{\"name\":\"Alice\",\"username\":\"alice\",\"email\":\"${email}\",\"html_url\":\"https://gitcode.com/alice\"}" +
-        "}"
+            "}"
     }
 
     private func reviewFactsIssuePayloadWithoutEmail(): String {
@@ -1684,7 +1853,7 @@ public class GitCodeWebhookETest {
             "\"project\":{\"path_with_namespace\":\"Cangjie/community\"}," +
             "\"object_attributes\":{\"iid\":4,\"action\":\"open\",\"title\":\"Need help\",\"description\":\"please check\",\"url\":\"https://gitcode.com/Cangjie/community/issues/4\",\"author\":{\"id\":${authorId},\"username\":\"${authorUsername}\",\"email\":\"${authorEmail}\",\"web_url\":\"https://gitcode.com/${authorUsername}\"}}," +
             "\"user\":{\"id\":${actorId},\"username\":\"${actorUsername}\",\"email\":\"${actorEmail}\",\"web_url\":\"https://gitcode.com/${actorUsername}\"}" +
-        "}"
+            "}"
     }
 
     private func scopedPrPayload(targetId: String, targetUsername: String, targetEmail: String, actorId!: String = "856442", actorUsername!: String = "l3gi0n", actorEmail!: String = "huxiaoming6@huawei.com"): String {
@@ -1703,7 +1872,7 @@ public class GitCodeWebhookETest {
             "\"project\":{\"path_with_namespace\":\"Cangjie/community\"}," +
             "\"object_attributes\":{\"iid\":5,\"action\":\"open\",\"title\":\"Need help\",\"description\":\"please check\",\"url\":\"https://gitcode.com/Cangjie/community/issues/5\"}," +
             "\"user\":{\"id\":${actorId},\"username\":\"${actorUsername}\",\"email\":\"${actorEmail}\",\"web_url\":\"https://gitcode.com/${actorUsername}\"}" +
-        "}"
+            "}"
     }
 
     private func scopedPrPayloadMissingTarget(actorId!: String = "856442", actorUsername!: String = "l3gi0n", actorEmail!: String = "huxiaoming6@huawei.com"): String {
@@ -1723,7 +1892,7 @@ public class GitCodeWebhookETest {
             "\"issue\":{\"iid\":4,\"author_id\":707874,\"author\":{\"id\":707874,\"username\":\"Leporide\",\"email\":\"leporide@example.com\"},\"title\":\"Issue 4\",\"description\":\"body\",\"url\":\"https://gitcode.com/Cangjie/community/issues/4\"}," +
             "\"object_attributes\":{\"id\":${commentId},\"author_id\":856442,\"note\":\"${note}\",\"noteable_type\":\"Issue\",\"url\":\"https://gitcode.com/Cangjie/community/issues/4#note_${commentId}\"}," +
             "\"user\":{\"id\":856442,\"username\":\"l3gi0n\",\"email\":\"huxiaoming6@huawei.com\",\"web_url\":\"https://gitcode.com/l3gi0n\"}" +
-        "}"
+            "}"
     }
 
     private func issue4NotePayloadMissingTarget(commentId!: String = "9010", note!: String = "natural comment"): String {
@@ -1733,7 +1902,7 @@ public class GitCodeWebhookETest {
             "\"issue\":{\"iid\":4,\"title\":\"Issue 4\",\"description\":\"body\",\"url\":\"https://gitcode.com/Cangjie/community/issues/4\"}," +
             "\"object_attributes\":{\"id\":${commentId},\"author_id\":856442,\"note\":\"${note}\",\"noteable_type\":\"Issue\",\"url\":\"https://gitcode.com/Cangjie/community/issues/4#note_${commentId}\"}," +
             "\"user\":{\"id\":856442,\"username\":\"l3gi0n\",\"email\":\"huxiaoming6@huawei.com\",\"web_url\":\"https://gitcode.com/l3gi0n\"}" +
-        "}"
+            "}"
     }
 
     private func issue4NotePayloadWithoutUrl(commentId!: String = "9020", note!: String = "natural comment"): String {
@@ -1743,7 +1912,7 @@ public class GitCodeWebhookETest {
             "\"issue\":{\"iid\":4,\"author_id\":707874,\"author\":{\"id\":707874,\"username\":\"Leporide\",\"email\":\"leporide@example.com\"},\"title\":\"Issue 4\",\"description\":\"body\",\"url\":\"https://gitcode.com/Cangjie/community/issues/4\"}," +
             "\"object_attributes\":{\"id\":${commentId},\"author_id\":999999,\"note\":\"${note}\",\"noteable_type\":\"Issue\"}," +
             "\"user\":{\"id\":999999,\"username\":\"external\",\"email\":\"external@example.com\",\"web_url\":\"https://gitcode.com/external\"}" +
-        "}"
+            "}"
     }
 
     private func processOnePayload(config: MonitorConfig, payload: String, eventName: String): (MonitorState, GcmMemoryLineSink, WebhookBatchResult) {
@@ -1760,7 +1929,8 @@ public class GitCodeWebhookETest {
     @TestCase
     public func p1SubjectsExtractByScopeAndClassifyWithoutScopeBleed(): Unit {
         // T-P1-P-001, T-P1-P-002, T-P1-N-001, T-P3-B-001
-        let issueSubjects = extractWebhookSubjectSet(JsonValue.fromStr(scopedIssuePayload("856442", "l3gi0n", "huxiaoming6@huawei.com")).asObject())
+        let issueSubjects = extractWebhookSubjectSet(
+            JsonValue.fromStr(scopedIssuePayload("856442", "l3gi0n", "huxiaoming6@huawei.com")).asObject())
         @Expect(issueSubjects.targetAuthor.isSome(), true)
         @Expect(issueSubjects.eventActor.isSome(), true)
         @Expect(issueSubjects.commentAuthor.isNone(), true)
@@ -1772,7 +1942,8 @@ public class GitCodeWebhookETest {
             case None => @Expect(true, false)
         }
 
-        let prSubjects = extractWebhookSubjectSet(JsonValue.fromStr(scopedPrPayload("707874", "target", "target@example.com")).asObject())
+        let prSubjects = extractWebhookSubjectSet(
+            JsonValue.fromStr(scopedPrPayload("707874", "target", "target@example.com")).asObject())
         let prPolicy = AuthorPolicyConfig()
         prPolicy.recordOnlyEnabled = true
         prPolicy.targetAuthorRule.emails = ["target@example.com"]
@@ -1799,7 +1970,8 @@ public class GitCodeWebhookETest {
         @Expect(classifyRecordOnlySubjects(noteSubjects, targetOnly).decision, "process")
         @Expect(classifyRecordOnlySubjects(noteSubjects, targetOnly).missingDiagnostics.contains("target_subject_missing"), false)
 
-        let missingTargetSubjects = extractWebhookSubjectSet(JsonValue.fromStr(issue4NotePayloadMissingTarget()).asObject())
+        let missingTargetSubjects = extractWebhookSubjectSet(
+            JsonValue.fromStr(issue4NotePayloadMissingTarget()).asObject())
         @Expect(missingTargetSubjects.targetAuthor.isNone(), true)
         @Expect(missingTargetSubjects.commentAuthor.isSome(), true)
         let missingPolicy = AuthorPolicyConfig()
@@ -1811,7 +1983,8 @@ public class GitCodeWebhookETest {
         @Expect(missingDecision.reason, "record_only_comment_author_id")
         @Expect(missingDecision.missingDiagnostics.contains("target_subject_missing"), true)
 
-        let missingIssueSubjects = extractWebhookSubjectSet(JsonValue.fromStr(scopedIssuePayloadMissingTarget()).asObject())
+        let missingIssueSubjects = extractWebhookSubjectSet(
+            JsonValue.fromStr(scopedIssuePayloadMissingTarget()).asObject())
         @Expect(missingIssueSubjects.targetAuthor.isNone(), true)
         @Expect(missingIssueSubjects.eventActor.isSome(), true)
         let issueTargetPolicy = AuthorPolicyConfig()
@@ -1999,10 +2172,12 @@ public class GitCodeWebhookETest {
         @Expect(ok.contractVersion, "gcm-metis-gitcode-review-v1")
         @Expect(validateReviewRequestForTest("{\"reviewRequest\":{\"repo\":\"cangjie/compiler\"}}").status, "contract_version_missing")
         @Expect(validateReviewRequestForTest("{\"contractVersion\":\"unknown\",\"reviewRequest\":{\"repo\":\"cangjie/compiler\"}}").status, "contract_version_unsupported")
-        let secret = validateReviewRequestForTest("{\"contractVersion\":\"gcm-metis-gitcode-review-v1\",\"reviewRequest\":{\"repo\":\"cangjie/compiler\",\"body\":\"Authorization: Bearer x\"}}")
+        let secret = validateReviewRequestForTest(
+            "{\"contractVersion\":\"gcm-metis-gitcode-review-v1\",\"reviewRequest\":{\"repo\":\"cangjie/compiler\",\"body\":\"Authorization: Bearer x\"}}")
         @Expect(secret.status, "payload_contains_secret")
         @Expect(secret.diagnostic.contains("Bearer x"), false)
-        let localPath = validateReviewRequestForTest("{\"contractVersion\":\"gcm-metis-gitcode-review-v1\",\"reviewRequest\":{\"repo\":\"cangjie/compiler\",\"body\":\"/Users/alice/private\"}}")
+        let localPath = validateReviewRequestForTest(
+            "{\"contractVersion\":\"gcm-metis-gitcode-review-v1\",\"reviewRequest\":{\"repo\":\"cangjie/compiler\",\"body\":\"/Users/alice/private\"}}")
         @Expect(localPath.status, "payload_contains_local_path")
         @Expect(localPath.diagnostic.contains("/Users/alice"), false)
         @Expect(validateReviewRequestForTest("{\"contractVersion\":\"gcm-metis-gitcode-review-v1\",\"reviewRequest\":{\"repo\":\"\"}}").status, "repo_missing")
@@ -2065,7 +2240,9 @@ public class GitCodeWebhookETest {
         let event = GitCodeEvent("gitcode:cangjie/compiler:issue:5:comment:9010", "cangjie", "compiler", "issue", "5", "bob", "", "https://gitcode.com/cangjie/compiler/issues/5#note_9010", "trigger body")
         let comments = ArrayList<GitCodeDiscussionComment>()
         for (i in 1..=20) {
-            comments.add(GitCodeDiscussionComment(id: "${i}", body: "previous-${i}-" + String(Array<Rune>(900, repeat: r'x')), author: "user${i}", createdAtMs: i * 1000))
+            comments.add(
+                GitCodeDiscussionComment(id: "${i}", body: "previous-${i}-" + String(Array<Rune>(900, repeat: r'x')),
+                    author: "user${i}", createdAtMs: i * 1000))
         }
         let context = GitCodeDiscussionContext(
             status: "resolved",
@@ -2095,10 +2272,13 @@ public class GitCodeWebhookETest {
         let queue = WebhookQueue(config.webhook.queueDir)
         @Expect(queue.enqueue(GitCodeWebhookDelivery("ctx-p2-p001", "main", "Note Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), issue4NotePayload(commentId: "9003", note: "trigger context").toArray()).ok, true)
         let sender = FakeHttpSender()
-        sender.enqueue(HttpResponseSpec(200, body: "{\"iid\":4,\"title\":\"Issue 4\",\"description\":\"API parent issue body\",\"html_url\":\"https://gitcode.com/Cangjie/community/issues/4\"}"))
-        sender.enqueue(HttpResponseSpec(200, body: "{\"comments\":[" +
-            "{\"id\":9001,\"body\":\"previous context A\",\"created_at_ms\":1000}," +
-            "{\"id\":9002,\"body\":\"previous context B\",\"created_at_ms\":2000}," +
+        sender.enqueue(
+            HttpResponseSpec(200,
+                body: "{\"iid\":4,\"title\":\"Issue 4\",\"description\":\"API parent issue body\",\"html_url\":\"https://gitcode.com/Cangjie/community/issues/4\"}"))
+        sender.enqueue(
+            HttpResponseSpec(200,
+                body: "{\"comments\":[" + "{\"id\":9001,\"body\":\"previous context A\",\"created_at_ms\":1000}," +
+                    "{\"id\":9002,\"body\":\"previous context B\",\"created_at_ms\":2000}," +
             "{\"id\":9003,\"body\":\"trigger context\",\"created_at_ms\":3000}" +
         "]}"))
         let runtime = RuntimeContainer(config, sender: Some<HttpSender>(sender))
@@ -2293,7 +2473,9 @@ public class GitCodeWebhookETest {
         let corporateIdentity = classifyCorporateAuthor(resolveAuthorEmails(corporate, GitCodeApiClient()), ["@huawei.com", "@h-partners.com"])
         @Expect(corporateIdentity.decision, "record_only")
         @Expect(corporateIdentity.corporateDomain, "@huawei.com")
-        let partner = JsonValue.fromStr("{\"user\":{\"username\":\"u\",\"emails\":[\"a@example.com\",\"b@h-partners.com\"]}}").asObject()
+        let partner = JsonValue
+            .fromStr("{\"user\":{\"username\":\"u\",\"emails\":[\"a@example.com\",\"b@h-partners.com\"]}}")
+            .asObject()
         @Expect(classifyCorporateAuthor(resolveAuthorEmails(partner, GitCodeApiClient()), ["@huawei.com", "@h-partners.com"]).decision, "record_only")
         let external = JsonValue.fromStr(reviewFactsIssuePayload(email: "user@example.com")).asObject()
         @Expect(classifyCorporateAuthor(resolveAuthorEmails(external, GitCodeApiClient()), ["@huawei.com", "@h-partners.com"]).decision, "process")
@@ -2303,12 +2485,18 @@ public class GitCodeWebhookETest {
         @Expect(missingIdentity.decision, "process")
         let malformed = JsonValue.fromStr("{\"user\":{\"username\":\"bad\",\"email\":\"not-mail\"}}").asObject()
         @Expect(resolveAuthorEmails(malformed, GitCodeApiClient()).diagnostics[0].code, "invalid_email")
-        let mrAuthor = JsonValue.fromStr("{\"merge_request\":{\"author\":{\"username\":\"carol\",\"name\":\"Carol\"}}}").asObject()
+        let mrAuthor = JsonValue
+            .fromStr("{\"merge_request\":{\"author\":{\"username\":\"carol\",\"name\":\"Carol\"}}}")
+            .asObject()
         @Expect(extractAuthorIdentityFromWebhook(mrAuthor).login, "carol")
         @Expect(extractAuthorIdentityFromWebhook(mrAuthor).displayName, "Carol")
-        let objectAuthor = JsonValue.fromStr("{\"object_attributes\":{\"author\":{\"username\":\"dan\",\"name\":\"Dan\"}}}").asObject()
+        let objectAuthor = JsonValue
+            .fromStr("{\"object_attributes\":{\"author\":{\"username\":\"dan\",\"name\":\"Dan\"}}}")
+            .asObject()
         @Expect(extractAuthorIdentityFromWebhook(objectAuthor).login, "dan")
-        let timeout = JsonValue.fromStr("{\"user\":{\"username\":\"erin\"},\"emailResolveStatus\":\"timeout\"}").asObject()
+        let timeout = JsonValue
+            .fromStr("{\"user\":{\"username\":\"erin\"},\"emailResolveStatus\":\"timeout\"}")
+            .asObject()
         @Expect(resolveAuthorEmails(timeout, GitCodeApiClient()).emailResolveStatus, "timeout")
     }
 
@@ -2365,7 +2553,8 @@ public class GitCodeWebhookETest {
         @Expect(classifyIssueKind("[Feature]: add cache", [], "", []), "feature-request")
         @Expect(classifyIssueKind("need help", ["question"], "", []), "question")
         @Expect(classifyIssueKind("broken yaml", [], "name: [", []), "unknown")
-        let prEn = extractPrFields("## Change Type\n- [x] Bugfix\n## Related Issue\nhttps://gitcode.com/cangjie/compiler/issues/1", [])
+        let prEn = extractPrFields(
+            "## Change Type\n- [x] Bugfix\n## Related Issue\nhttps://gitcode.com/cangjie/compiler/issues/1", [])
         @Expect(prEn.changeTypes[0], "Bugfix")
         @Expect(prEn.relatedIssues[0], "https://gitcode.com/cangjie/compiler/issues/1")
         @Expect(extractPrFields("## 变更类型\n- [x] 问题修复\n## 关联 Issue\n无", []).changeTypes[0], "问题修复")
@@ -2376,8 +2565,8 @@ public class GitCodeWebhookETest {
         // T-CONTRACT-007, T-TEMPLATE-013, T-TEMPLATE-014, T-IDENTITY-009, T-AP-PROCESSOR-001, T-AP-E2E-001
         let parsed = parseGitCodeWebhookPayload("Note Hook", "{" +
             "\"project\":{\"path_with_namespace\":\"cangjie/compiler\"}," +
-            "\"issue\":{\"iid\":12,\"title\":\"question\",\"description\":\"issue body\"}," +
-            "\"object_attributes\":{\"id\":9001,\"action\":\"create\",\"note\":\"comment body\",\"noteable_type\":\"Issue\",\"url\":\"https://gitcode.com/cangjie/compiler/issues/12#note_9001\"}," +
+                "\"issue\":{\"iid\":12,\"title\":\"question\",\"description\":\"issue body\"}," +
+                "\"object_attributes\":{\"id\":9001,\"action\":\"create\",\"note\":\"comment body\",\"noteable_type\":\"Issue\",\"url\":\"https://gitcode.com/cangjie/compiler/issues/12#note_9001\"}," +
             "\"user\":{\"username\":\"alice\",\"email\":\"alice@example.com\"}" +
         "}")
         @Expect(parsed.ok, true)
@@ -2470,9 +2659,14 @@ public class GitCodeWebhookETest {
     public func t1GcmUnit001002FetchMaintainersAndCodeownersThroughFakeGitCodeApi(): Unit {
         // T1-GCM-UNIT-001, T1-GCM-UNIT-002, T1-GCM-NEG-002, T1-GCM-BOUND-001
         let sender = FakeHttpSender()
-        sender.enqueue(HttpResponseSpec(200, body: "{\"content\":\"PHRhYmxlPjx0cj48dGQ+VG9vbHM8L3RkPjx0ZD5AYWxpY2UgQGJvYjwvdGQ+PHRkPkNhbmdqaWU8L3RkPjx0ZD5jYW5namllX3Rvb2xzPC90ZD48L3RyPjwvdGFibGU+\",\"encoding\":\"base64\"}"))
-        sender.enqueue(HttpResponseSpec(200, body: "{\"content\":\"/src/ @codeowner bad-owner\\n/src/special.cj @specific\\n\"}"))
-        sender.enqueue(HttpResponseSpec(200, body: "{\"files\":[{\"filename\":\"src/file0.cj\"},{\"filename\":\"src/special.cj\"}]}"))
+        sender.enqueue(
+            HttpResponseSpec(200,
+                body: "{\"content\":\"PHRhYmxlPjx0cj48dGQ+VG9vbHM8L3RkPjx0ZD5AYWxpY2UgQGJvYjwvdGQ+PHRkPkNhbmdqaWU8L3RkPjx0ZD5jYW5namllX3Rvb2xzPC90ZD48L3RyPjwvdGFibGU+\",\"encoding\":\"base64\"}"))
+        sender.enqueue(
+            HttpResponseSpec(200, body: "{\"content\":\"/src/ @codeowner bad-owner\\n/src/special.cj @specific\\n\"}"))
+        sender.enqueue(
+            HttpResponseSpec(200,
+                body: "{\"files\":[{\"filename\":\"src/file0.cj\"},{\"filename\":\"src/special.cj\"}]}"))
         let client = GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5", token: "secret-token")
         let repoList = fetchRepoListMd(client, sender: sender)
         let team = resolveTeamLeaders("Cangjie/cangjie_tools", rows: parseRepoListMd(repoList.text).rows)

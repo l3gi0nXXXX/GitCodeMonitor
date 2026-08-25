@@ -152,7 +152,7 @@ private class WebhookHttpServerCloseStep {
     public func wait(timeoutMs: Int64): (Bool, Bool, String) {
         synchronized(this.lock) {
             if (!this.settled && timeoutMs > 0) {
-                let _ = this.settledCondition.waitUntil({ => this.settled }, timeout: Duration.millisecond * timeoutMs)
+                let _ = this.settledCondition.waitUntil({=> this.settled}, timeout: Duration.millisecond * timeoutMs)
             }
             (this.settled, this.closed, this.diagnostic)
         }
@@ -167,6 +167,8 @@ public class WebhookHttpServerRuntime {
     private let config: MonitorConfig
     private let queue: WebhookQueue
     private let lock = Mutex()
+    private let bindLock = Mutex()
+    private let bindCondition: Condition
     private let beforeCloseForTest: ?() -> Unit
     private let stopRequested = AtomicBool(false)
     private var server: Option<Server> = None
@@ -187,15 +189,23 @@ public class WebhookHttpServerRuntime {
     private var stopGate: Bool = false
     private var closeStep: ?WebhookHttpServerCloseStep = None<WebhookHttpServerCloseStep>
     private var closingServer: ?Server = None<Server>
+    private var bindGeneration: Int64 = 0
+    private var bindStatus: String = "idle"
+    private var bindDiagnostic: String = ""
 
     public init(config: MonitorConfig, queue: WebhookQueue, beforeCloseForTest!: ?() -> Unit = None<() -> Unit>) {
         this.config = config
         this.queue = queue
         this.beforeCloseForTest = beforeCloseForTest
+        synchronized(this.bindLock) {
+            this.bindCondition = this.bindLock.condition()
+        }
     }
 
     public func start(): WebhookHttpServerStartResult {
-        appendGcmListenerDiagnostic("start_enter", detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port} enabled=${this.config.webhook.enabled}")
+        appendGcmListenerDiagnostic("start_enter",
+            detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port} enabled=${this.config.webhook.enabled}")
+        var startedGeneration: Int64 = 0
         synchronized(this.lock) {
             if (!this.config.webhook.enabled) {
                 this.listenerStatus = "disabled"
@@ -211,16 +221,27 @@ public class WebhookHttpServerRuntime {
             }
             if (this.server.isSome()) {
                 appendGcmListenerDiagnostic("start_already_started")
-                return WebhookHttpServerStartResult(true, "already_started", snapshot: this.snapshotLocked())
+                let alreadyListening = this.listenerStatus == "listening"
+                return WebhookHttpServerStartResult(alreadyListening,
+                    if (alreadyListening) {
+                        "already_started"
+                    } else {
+                        "starting"
+                    }, snapshot: this.snapshotLocked())
             }
             if (this.stopGate) {
                 return WebhookHttpServerStartResult(false, "stopping", snapshot: this.snapshotLocked())
             }
             try {
-                appendGcmListenerDiagnostic("server_build_enter", detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port}")
+                appendGcmListenerDiagnostic("server_build_enter",
+                    detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port}")
+                this.listenerGeneration++
+                let generation = this.listenerGeneration
+                this.beginBindAttempt(generation)
                 let s = ServerBuilder()
                     .addr(this.config.webhook.bindHost)
                     .port(UInt16(this.config.webhook.port))
+                    .afterBind({=> this.completeBindAttempt(generation, "bound")})
                     .build()
                 s.logger.level = LogLevel.OFF
                 appendGcmListenerDiagnostic("server_build_done")
@@ -234,10 +255,8 @@ public class WebhookHttpServerRuntime {
                     this.handleHealthzContext(ctx)
                 })
                 this.server = Some<Server>(s)
-                this.listenerGeneration++
-                let generation = this.listenerGeneration
                 this.stopRequested.store(false)
-                this.listenerStatus = "listening"
+                this.listenerStatus = "starting"
                 this.startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
                 this.lastError = ""
                 this.serveWorkerDone = false
@@ -257,6 +276,11 @@ public class WebhookHttpServerRuntime {
                             diagnostic = redactServicePayload(e.message).rawHash
                         }
                     }
+                    this.completeBindAttempt(generation, if (failed) {
+                        "failed"
+                    } else {
+                        "stopped"
+                    }, diagnostic: diagnostic)
                     synchronized(this.lock) {
                         if (this.listenerGeneration != generation) { return }
                         this.serveWorkerDone = true
@@ -272,14 +296,44 @@ public class WebhookHttpServerRuntime {
                     appendGcmListenerDiagnostic("serve_worker_done", detail: "failed=${failed}")
                 }
                 this.serveWorker = Some<Future<Unit>>(worker)
-                appendGcmListenerDiagnostic("start_listening")
-                WebhookHttpServerStartResult(true, "listening", snapshot: this.snapshotLocked())
+                startedGeneration = generation
             } catch (e: Exception) {
                 this.listenerStatus = "degraded"
                 this.lastError = redactServicePayload(e.message).rawHash
                 appendGcmListenerDiagnostic("start_bind_failed", detail: "errorHash=${this.lastError}")
-                WebhookHttpServerStartResult(false, "bind_failed", snapshot: this.snapshotLocked())
+                return WebhookHttpServerStartResult(false, "bind_failed", snapshot: this.snapshotLocked())
             }
+        }
+        let bindResult = this.waitBindAttempt(startedGeneration, 500)
+        if (bindResult[0] == "bound") {
+            return synchronized(this.lock) {
+                if (this.listenerGeneration == startedGeneration && this.server.isSome() && !this.serveWorkerDone) {
+                    this.listenerStatus = "listening"
+                    appendGcmListenerDiagnostic("start_listening")
+                    WebhookHttpServerStartResult(true, "listening", snapshot: this.snapshotLocked())
+                } else {
+                    this.listenerStatus = "degraded"
+                    this.lastError = "listener_stopped_before_ready"
+                    WebhookHttpServerStartResult(false, "bind_failed", snapshot: this.snapshotLocked())
+                }
+            }
+        }
+        let failedStatus = if (bindResult[0] == "pending") {
+            "bind_timeout"
+        } else {
+            "bind_failed"
+        }
+        let _ = this.stop(timeoutMs: 500)
+        synchronized(this.lock) {
+            if (this.listenerGeneration == startedGeneration) {
+                this.listenerStatus = "degraded"
+                this.lastError = if (!bindResult[1].isEmpty()) {
+                    bindResult[1]
+                } else {
+                    failedStatus
+                }
+            }
+            WebhookHttpServerStartResult(false, failedStatus, snapshot: this.snapshotLocked())
         }
     }
 
@@ -505,6 +559,42 @@ public class WebhookHttpServerRuntime {
         }
     }
 
+    private func beginBindAttempt(generation: Int64): Unit {
+        synchronized(this.bindLock) {
+            this.bindGeneration = generation
+            this.bindStatus = "pending"
+            this.bindDiagnostic = ""
+        }
+    }
+
+    private func completeBindAttempt(generation: Int64, status: String, diagnostic!: String = ""): Unit {
+        synchronized(this.bindLock) {
+            if (this.bindGeneration != generation || this.bindStatus != "pending") {
+                return
+            }
+            this.bindStatus = status
+            this.bindDiagnostic = diagnostic
+            this.bindCondition.notifyAll()
+        }
+    }
+
+    private func waitBindAttempt(generation: Int64, timeoutMs: Int64): (String, String) {
+        synchronized(this.bindLock) {
+            if (this.bindGeneration == generation && this.bindStatus == "pending" && timeoutMs > 0) {
+                let _ = this
+                    .bindCondition
+                    .waitUntil(
+                        {=> this.bindGeneration != generation || this.bindStatus != "pending"},
+                        timeout: Duration.millisecond * timeoutMs
+                    )
+            }
+            if (this.bindGeneration != generation) {
+                return ("superseded", "")
+            }
+            (this.bindStatus, this.bindDiagnostic)
+        }
+    }
+
     private func verifyPortReleased(expectedGeneration: Int64, hadServer: Bool): Bool {
         if (!hadServer || !this.config.webhook.enabled) { return true }
         let host = this.config.webhook.bindHost.trimAscii()
@@ -514,7 +604,7 @@ public class WebhookHttpServerRuntime {
         }
         if (!identityMatches) { return false }
         var rebound = false
-        try (socket = TcpServerSocket(bindAt: UInt16(this.config.webhook.port))) {
+        try (socket = TcpServerSocket(bindAt: IPSocketAddress(host, UInt16(this.config.webhook.port)))) {
             socket.bind()
             rebound = true
         } catch (_: Exception) {
@@ -633,11 +723,20 @@ public func collectWebhookHeaders(ctx: HttpContext): Array<(String, String)> {
 }
 
 public func webhookRequestRemoteAddress(ctx: HttpContext): String {
-    (ctx.request.headers.getFirst("X-Forwarded-For") ??
-        ctx.request.headers.getFirst("x-forwarded-for") ??
-        ctx.request.headers.getFirst("X-Real-IP") ??
-        ctx.request.headers.getFirst("x-real-ip") ??
-        "").trimAscii()
+    (ctx
+        .request
+        .headers
+        .getFirst("X-Forwarded-For") ?? ctx
+        .request
+        .headers
+        .getFirst("x-forwarded-for") ?? ctx
+        .request
+        .headers
+        .getFirst("X-Real-IP") ?? ctx
+        .request
+        .headers
+        .getFirst("x-real-ip") ?? "")
+        .trimAscii()
 }
 
 public func readWebhookRequestBody(ctx: HttpContext, maxBytes: Int64): WebhookBodyReadResult {

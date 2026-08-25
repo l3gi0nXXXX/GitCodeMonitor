@@ -1,28 +1,145 @@
 package gitcodemonitor
 
+import std.convert.Parsable
 import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove, rename}
+import std.posix.link
 import std.sync.*
+import std.time.*
 import stdx.encoding.json.{JsonInt, JsonObject, JsonString, JsonValue}
 
 private let gcmPluginLeaseIoLock = Mutex()
-private let gcmPluginLeaseIoCondition: Condition = synchronized(gcmPluginLeaseIoLock) { gcmPluginLeaseIoLock.condition() }
-private var gcmPluginLeaseIoActive: Bool = false
 private var gcmPluginLeaseTempSequence: Int64 = 0
 
-private func beginGcmPluginLeaseIo(): Int64 {
+private func nextGcmPluginLeaseIoSequence(): Int64 {
     synchronized(gcmPluginLeaseIoLock) {
-        let _ = gcmPluginLeaseIoCondition.waitUntil({ => !gcmPluginLeaseIoActive })
-        gcmPluginLeaseIoActive = true
         gcmPluginLeaseTempSequence++
         gcmPluginLeaseTempSequence
     }
 }
 
-private func finishGcmPluginLeaseIo(): Unit {
-    synchronized(gcmPluginLeaseIoLock) {
-        gcmPluginLeaseIoActive = false
-        gcmPluginLeaseIoCondition.notifyAll()
+private class GcmPluginLeaseMutationClaim {
+    public let ok: Bool
+    public let status: String
+    public let lockPath: String
+    public let ownerPath: String
+    public let token: String
+    public let sequence: Int64
+
+    public init(ok: Bool, status: String, lockPath: String, ownerPath: String, token: String, sequence: Int64) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.lockPath = lockPath.trimAscii()
+        this.ownerPath = ownerPath.trimAscii()
+        this.token = token.trimAscii()
+        this.sequence = sequence
+    }
+}
+
+private class GcmPluginLeaseLockOwner {
+    public let ok: Bool
+    public let pid: Int64
+    public let startedAtMs: Int64
+    public let sequence: Int64
+
+    public init(ok: Bool, pid!: Int64 = 0, startedAtMs!: Int64 = 0, sequence!: Int64 = 0) {
+        this.ok = ok
+        this.pid = pid
+        this.startedAtMs = startedAtMs
+        this.sequence = sequence
+    }
+}
+
+private func parseGcmPluginLeaseLockOwner(token: String): GcmPluginLeaseLockOwner {
+    let fields = token.trimAscii().split(":")
+    if (fields.size != 3) { return GcmPluginLeaseLockOwner(false) }
+    try {
+        let pid = Int64.parse(fields[0])
+        let startedAtMs = Int64.parse(fields[1])
+        let sequence = Int64.parse(fields[2])
+        GcmPluginLeaseLockOwner(pid > 0 && startedAtMs > 0 && sequence > 0, pid: pid, startedAtMs: startedAtMs, sequence: sequence)
+    } catch (_: Exception) {
+        GcmPluginLeaseLockOwner(false)
+    }
+}
+
+private func readGcmPluginLeaseLockToken(path: String): String {
+    try {
+        String.fromUtf8(File.readFrom(Path(path))).trimAscii()
+    } catch (_: Exception) {
+        ""
+    }
+}
+
+private func acquireGcmPluginLeaseMutation(path: String, timeoutMs!: Int64 = 500): GcmPluginLeaseMutationClaim {
+    if (path.trimAscii().isEmpty()) {
+        return GcmPluginLeaseMutationClaim(false, "missing_lease_path", "", "", "", 0)
+    }
+    let sequence = nextGcmPluginLeaseIoSequence()
+    let pid = getProcessId()
+    let startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
+    let token = "${pid}:${startedAtMs}:${sequence}"
+    let lockPath = path + ".lock"
+    let ownerPath = path + ".lock-owner-${pid}-${startedAtMs}-${sequence}"
+    try {
+        let parent = Path(path).parent
+        if (!exists(parent)) { Directory.create(parent, recursive: true) }
+        File.writeTo(Path(ownerPath), token.toArray())
+    } catch (e: Exception) {
+        if (exists(Path(ownerPath)) && readGcmPluginLeaseLockToken(ownerPath) == token) {
+            try { remove(Path(ownerPath)) } catch (_: Exception) { () }
+        }
+        return GcmPluginLeaseMutationClaim(false, "lease_lock_owner_write_failed", lockPath, ownerPath, token, sequence)
+    }
+    let deadline = MonoTime.now() + Duration.millisecond * max(0, timeoutMs)
+    var completed = None<GcmPluginLeaseMutationClaim>
+    while (completed.isNone()) {
+        if (link(ownerPath, lockPath) == 0) {
+            completed = Some<GcmPluginLeaseMutationClaim>(GcmPluginLeaseMutationClaim(true, "acquired", lockPath, ownerPath, token, sequence))
+            break
+        }
+        let observedToken = readGcmPluginLeaseLockToken(lockPath)
+        let observed = parseGcmPluginLeaseLockOwner(observedToken)
+        if (observed.ok) {
+            let probe = gcmProbeProcessExists(observed.pid)
+            if (probe.status == "pid_missing") {
+                let quarantine = lockPath + ".stale-${pid}-${startedAtMs}-${sequence}"
+                var moved = false
+                try {
+                    rename(Path(lockPath), to: Path(quarantine), overwrite: false)
+                    moved = true
+                } catch (_: Exception) {
+                    moved = false
+                }
+                if (moved) {
+                    try { remove(Path(quarantine)) } catch (_: Exception) { () }
+                    let staleOwner = path + ".lock-owner-${observed.pid}-${observed.startedAtMs}-${observed.sequence}"
+                    if (exists(Path(staleOwner)) && readGcmPluginLeaseLockToken(staleOwner) == observedToken) {
+                        try { remove(Path(staleOwner)) } catch (_: Exception) { () }
+                    }
+                    continue
+                }
+            }
+        }
+        if (MonoTime.now() >= deadline) {
+            if (exists(Path(ownerPath)) && readGcmPluginLeaseLockToken(ownerPath) == token) {
+                try { remove(Path(ownerPath)) } catch (_: Exception) { () }
+            }
+            completed = Some<GcmPluginLeaseMutationClaim>(GcmPluginLeaseMutationClaim(false, "lease_lock_timeout", lockPath, ownerPath, token, sequence))
+            break
+        }
+        sleep(Duration.millisecond * 2)
+    }
+    completed.getOrThrow()
+}
+
+private func releaseGcmPluginLeaseMutation(claim: GcmPluginLeaseMutationClaim): Unit {
+    if (!claim.ok) { return }
+    if (readGcmPluginLeaseLockToken(claim.lockPath) == claim.token) {
+        try { remove(Path(claim.lockPath)) } catch (_: Exception) { () }
+    }
+    if (exists(Path(claim.ownerPath)) && readGcmPluginLeaseLockToken(claim.ownerPath) == claim.token) {
+        try { remove(Path(claim.ownerPath)) } catch (_: Exception) { () }
     }
 }
 
@@ -176,11 +293,16 @@ public func gcmPluginLeaseFromJson(root: JsonObject): GcmPluginLease {
 }
 
 public func writeGcmPluginLease(path: String, lease: GcmPluginLease): GcmPluginLeaseIoResult {
-    let sequence = beginGcmPluginLeaseIo()
+    let claim = acquireGcmPluginLeaseMutation(path)
+    if (!claim.ok) {
+        let publicStatus = if (claim.status == "lease_lock_owner_write_failed") { "lease_write_failed" } else { claim.status }
+        let diagnostic = if (publicStatus == claim.status) { "" } else { claim.status }
+        return GcmPluginLeaseIoResult(false, publicStatus, lease: lease, diagnostic: diagnostic)
+    }
     try {
-        writeGcmPluginLeaseUnlocked(path, lease, sequence: sequence)
+        writeGcmPluginLeaseUnlocked(path, lease, sequence: claim.sequence)
     } finally {
-        finishGcmPluginLeaseIo()
+        releaseGcmPluginLeaseMutation(claim)
     }
 }
 
@@ -234,12 +356,7 @@ private func writeGcmPluginLeaseIfIdentityMatchesUnlocked(
 }
 
 public func readGcmPluginLease(path: String): GcmPluginLeaseIoResult {
-    let _ = beginGcmPluginLeaseIo()
-    try {
-        readGcmPluginLeaseUnlocked(path)
-    } finally {
-        finishGcmPluginLeaseIo()
-    }
+    readGcmPluginLeaseUnlocked(path)
 }
 
 private func readGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult {
@@ -259,11 +376,12 @@ private func readGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult {
 }
 
 public func removeGcmPluginLease(path: String): GcmPluginLeaseIoResult {
-    let _ = beginGcmPluginLeaseIo()
+    let claim = acquireGcmPluginLeaseMutation(path)
+    if (!claim.ok) { return GcmPluginLeaseIoResult(false, claim.status) }
     try {
         removeGcmPluginLeaseUnlocked(path)
     } finally {
-        finishGcmPluginLeaseIo()
+        releaseGcmPluginLeaseMutation(claim)
     }
 }
 
@@ -281,13 +399,14 @@ private func removeGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult 
 }
 
 public func markGcmPluginLeaseStopped(path: String, nowMs!: Int64): GcmPluginLeaseIoResult {
-    let sequence = beginGcmPluginLeaseIo()
+    let claim = acquireGcmPluginLeaseMutation(path)
+    if (!claim.ok) { return GcmPluginLeaseIoResult(false, claim.status) }
     try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
-        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""), sequence: sequence)
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""), sequence: claim.sequence)
     } finally {
-        finishGcmPluginLeaseIo()
+        releaseGcmPluginLeaseMutation(claim)
     }
 }
 
@@ -297,7 +416,8 @@ public func markGcmPluginLeaseStoppedIfIdentityMatches(
     nowMs!: Int64,
     afterReadForTest!: ?() -> Unit = None<() -> Unit>
 ): GcmPluginLeaseIoResult {
-    let sequence = beginGcmPluginLeaseIo()
+    let claim = acquireGcmPluginLeaseMutation(path)
+    if (!claim.ok) { return GcmPluginLeaseIoResult(false, claim.status) }
     try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
@@ -307,9 +427,9 @@ public func markGcmPluginLeaseStoppedIfIdentityMatches(
         if (!gcmPluginLeaseIdentityMatches(current.lease, expected)) {
             return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: current.lease)
         }
-        writeGcmPluginLeaseIfIdentityMatchesUnlocked(path, expected, current.lease.withState("stopped", nowMs, orphanReason: ""), sequence)
+        writeGcmPluginLeaseIfIdentityMatchesUnlocked(path, expected, current.lease.withState("stopped", nowMs, orphanReason: ""), claim.sequence)
     } finally {
-        finishGcmPluginLeaseIo()
+        releaseGcmPluginLeaseMutation(claim)
     }
 }
 
@@ -319,7 +439,12 @@ public func writeGcmPluginLeaseHeartbeatIfIdentityMatches(
     nowMs: Int64,
     afterReadForTest!: ?() -> Unit = None<() -> Unit>
 ): GcmPluginLeaseIoResult {
-    let sequence = beginGcmPluginLeaseIo()
+    let claim = acquireGcmPluginLeaseMutation(path)
+    if (!claim.ok) {
+        let publicStatus = if (claim.status == "lease_lock_owner_write_failed") { "lease_write_failed" } else { claim.status }
+        let diagnostic = if (publicStatus == claim.status) { "" } else { claim.status }
+        return GcmPluginLeaseIoResult(false, publicStatus, diagnostic: diagnostic)
+    }
     try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
@@ -329,9 +454,9 @@ public func writeGcmPluginLeaseHeartbeatIfIdentityMatches(
         if (!gcmPluginLeaseIdentityMatches(current.lease, expected)) {
             return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: current.lease)
         }
-        writeGcmPluginLeaseIfIdentityMatchesUnlocked(path, expected, current.lease.withHeartbeat(nowMs), sequence)
+        writeGcmPluginLeaseIfIdentityMatchesUnlocked(path, expected, current.lease.withHeartbeat(nowMs), claim.sequence)
     } finally {
-        finishGcmPluginLeaseIo()
+        releaseGcmPluginLeaseMutation(claim)
     }
 }
 
@@ -343,13 +468,14 @@ public func gcmPluginLeaseIdentityMatches(actual: GcmPluginLease, expected: GcmP
 }
 
 public func markGcmPluginLeaseOrphan(path: String, reason: String, nowMs!: Int64): GcmPluginLeaseIoResult {
-    let sequence = beginGcmPluginLeaseIo()
+    let claim = acquireGcmPluginLeaseMutation(path)
+    if (!claim.ok) { return GcmPluginLeaseIoResult(false, claim.status) }
     try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
-        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("orphan_detected", nowMs, orphanReason: reason), sequence: sequence)
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("orphan_detected", nowMs, orphanReason: reason), sequence: claim.sequence)
     } finally {
-        finishGcmPluginLeaseIo()
+        releaseGcmPluginLeaseMutation(claim)
     }
 }
 

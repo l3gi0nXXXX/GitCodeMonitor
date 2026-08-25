@@ -88,15 +88,10 @@ public class GcmPluginOrphanHandleResult {
 }
 
 // Historical compatibility runtime; gcmPluginMain no longer starts it in production.
-public class GcmPluginWatchdogRuntime {
-    private let leasePath: String
+class GcmPluginWatchdogRuntime {
     private let baseLease: GcmPluginLease
     private let writer: GcmPluginStdioWriter
-    private let listener: WebhookHttpServerRuntime
-    private let processorLoop: WebhookProcessorLoopRuntime
-    private let runtime: RuntimeContainer
-    private let state: MonitorState
-    private let lifecycle: GcmPluginRuntimeLifecycle
+    private let instance: GcmPluginRuntimeInstance
     private let intervalMs: Int64
     private let forceOrphan: Bool
     private let stopRequested = AtomicBool(false)
@@ -105,25 +100,14 @@ public class GcmPluginWatchdogRuntime {
     private var consecutiveParentProbeFailures: Int64 = 0
 
     public init(
-        leasePath: String,
-        lease: GcmPluginLease,
         writer: GcmPluginStdioWriter,
-        listener: WebhookHttpServerRuntime,
-        processorLoop: WebhookProcessorLoopRuntime,
-        runtime: RuntimeContainer,
-        state: MonitorState,
-        lifecycle: GcmPluginRuntimeLifecycle,
+        instance: GcmPluginRuntimeInstance,
         intervalMs!: Int64 = 1000,
         forceOrphan!: Bool = false
     ) {
-        this.leasePath = leasePath.trimAscii()
-        this.baseLease = lease
+        this.baseLease = instance.leaseIdentity ?? emptyGcmPluginLease()
         this.writer = writer
-        this.listener = listener
-        this.processorLoop = processorLoop
-        this.runtime = runtime
-        this.state = state
-        this.lifecycle = lifecycle
+        this.instance = instance
         this.intervalMs = if (intervalMs <= 0) { 1000 } else { intervalMs }
         this.forceOrphan = forceOrphan
     }
@@ -163,12 +147,12 @@ public class GcmPluginWatchdogRuntime {
                 observedParentPidStatus: observedParentProbe.status
             )
             let ticked = gcmPluginWatchdogTick(
-                GcmPluginWatchdogContext(this.leasePath, this.baseLease, parentSnapshot, parentProbeFailureCount: this.consecutiveParentProbeFailures, parentProbeFailureThreshold: 3, forceOrphan: this.forceOrphan),
+                GcmPluginWatchdogContext(this.instance.leasePath ?? "", this.baseLease, parentSnapshot, parentProbeFailureCount: this.consecutiveParentProbeFailures, parentProbeFailureThreshold: 3, forceOrphan: this.forceOrphan),
                 nowMs: DateTime.now().toUnixTimeStamp().toMilliseconds()
             )
             this.consecutiveParentProbeFailures = ticked.parentProbeFailureCount
             if (ticked.orphanDetected) {
-                let _ = gcmPluginHandleOrphan(this.leasePath, this.writer, this.listener, this.processorLoop, this.runtime, this.state, this.lifecycle)
+                let _ = gcmPluginHandleOrphan(this.writer, this.instance)
                 exit(0)
             }
             sleep(Duration.millisecond * this.intervalMs)
@@ -178,7 +162,6 @@ public class GcmPluginWatchdogRuntime {
 
 public func gcmPluginWatchdogTick(context: GcmPluginWatchdogContext, nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds()): GcmPluginWatchdogTickResult {
     if (context.forceOrphan) {
-        let _ = markGcmPluginLeaseOrphan(context.leasePath, "test_injected_orphan", nowMs: nowMs)
         return GcmPluginWatchdogTickResult(true, "orphan_detected", reason: "test_injected_orphan")
     }
 
@@ -216,55 +199,33 @@ public func gcmPluginWatchdogTick(context: GcmPluginWatchdogContext, nowMs!: Int
     }
 
     if (context.parentSnapshot.observedParentPid > 0 && context.parentSnapshot.observedParentPid != context.lease.parentPid) {
-        let _ = markGcmPluginLeaseOrphan(context.leasePath, "parent_mismatch_unreachable", nowMs: nowMs)
         return GcmPluginWatchdogTickResult(true, "orphan_detected", reason: "parent_mismatch_unreachable", parentProbeFailureCount: currentFailureCount)
     }
-    let _ = markGcmPluginLeaseOrphan(context.leasePath, "parent_lost", nowMs: nowMs)
     GcmPluginWatchdogTickResult(true, "orphan_detected", reason: "parent_lost", parentProbeFailureCount: currentFailureCount)
 }
 
-public func gcmPluginHandleOrphanForTest(
-    leasePath: String,
+func gcmPluginHandleOrphanForTest(
     writer: GcmPluginStdioWriter,
-    listener: WebhookHttpServerRuntime,
-    processorLoop: WebhookProcessorLoopRuntime,
-    runtime: RuntimeContainer,
-    state: MonitorState,
-    lifecycle!: GcmPluginRuntimeLifecycle = GcmPluginRuntimeLifecycle()
+    instance: GcmPluginRuntimeInstance
 ): GcmPluginOrphanHandleResult {
-    gcmPluginHandleOrphan(leasePath, writer, listener, processorLoop, runtime, state, lifecycle)
+    gcmPluginHandleOrphan(writer, instance)
 }
 
 func gcmPluginHandleOrphan(
-    leasePath: String,
     writer: GcmPluginStdioWriter,
-    listener: WebhookHttpServerRuntime,
-    processorLoop: WebhookProcessorLoopRuntime,
-    runtime: RuntimeContainer,
-    state: MonitorState,
-    lifecycle: GcmPluginRuntimeLifecycle
+    instance: GcmPluginRuntimeInstance
 ): GcmPluginOrphanHandleResult {
-    let loaded = readGcmPluginLease(leasePath)
-    let shutdown = shutdownGcmPluginRuntime(
-        runtime,
-        state,
-        Some<String>(leasePath),
-        None<GcmPluginLeaseHeartbeatRuntime>,
-        processorLoop,
-        listener,
-        lifecycle,
-        leaseIdentity: if (loaded.ok) { Some<GcmPluginLease>(loaded.lease) } else { None<GcmPluginLease> },
-        reason: "orphan_detected",
-        timeoutMs: 2500
-    )
+    let shutdown = shutdownGcmPluginRuntime(instance, reason: "orphan_detected", timeoutMs: 2500)
     var frameEmitted = false
-    if (loaded.ok) {
-        writer.writeFrame(gcmPluginOrphanDetectedFrame(loaded.lease))
-        frameEmitted = true
+    match (instance.leaseIdentity) {
+        case Some(identity) =>
+            writer.writeFrame(gcmPluginOrphanDetectedFrame(identity))
+            frameEmitted = true
+        case None => ()
     }
     let processorStopped = shutdown.processorStatus == "stopped" || shutdown.processorStatus == "not_started"
     let listenerStopped = shutdown.portReleased
-    GcmPluginOrphanHandleResult(shutdown.ok, frameEmitted, processorStopped, listenerStopped, if (!loaded.ok) { "lease_unavailable" } else if (shutdown.ok) { "handled" } else { "cleanup_pending" })
+    GcmPluginOrphanHandleResult(shutdown.ok, frameEmitted, processorStopped, listenerStopped, if (instance.leaseIdentity.isNone()) { "lease_unavailable" } else if (shutdown.ok) { "handled" } else { "cleanup_pending" })
 }
 
 public func gcmPluginOrphanDetectedFrame(lease: GcmPluginLease): ServiceFrame {

@@ -2,6 +2,7 @@ package gitcodemonitor
 
 import std.collection.*
 import std.fs.{Directory, File, Path, exists, remove}
+import std.sync.*
 
 public class WebhookQueueResult {
     public let ok: Bool
@@ -27,6 +28,7 @@ public class WebhookPayloadReadResult {
 
 public class WebhookQueue {
     public let queueDir: String
+    private let enqueueLock = Mutex()
     public init(queueDir: String) {
         this.queueDir = queueDir
     }
@@ -40,30 +42,32 @@ public class WebhookQueue {
     }
 
     public func enqueue(delivery: GitCodeWebhookDelivery, body: Array<Byte>): WebhookQueueResult {
-        try {
-            ensureDirs()
-            if (findStatus(delivery.deliveryId) != "") {
-                return WebhookQueueResult(true, "already_exists")
+        synchronized(this.enqueueLock) {
+            try {
+                ensureDirs()
+                if (findStatus(delivery.deliveryId) != "") {
+                    return WebhookQueueResult(true, "already_exists")
+                }
+                let payload = payloadPath(delivery.deliveryId)
+                File.writeTo(Path(payload), body)
+                let stored = GitCodeWebhookDelivery(
+                    delivery.deliveryId,
+                    delivery.endpointId,
+                    delivery.eventName,
+                    delivery.receivedAtMs,
+                    delivery.bodyHash,
+                    payload,
+                    "pending",
+                    delivery.attempts,
+                    "",
+                    delivery.nextAttemptAtMs,
+                    delivery.sourceIpHash
+                )
+                File.writeTo(Path(statusPath("pending", delivery.deliveryId)), webhookDeliveryToJson(stored).toJsonString().toArray())
+                WebhookQueueResult(true, "enqueued")
+            } catch (e: Exception) {
+                WebhookQueueResult(false, "queue_unavailable", diagnostic: hashRawPayload(e.message))
             }
-            let payload = payloadPath(delivery.deliveryId)
-            File.writeTo(Path(payload), body)
-            let stored = GitCodeWebhookDelivery(
-                delivery.deliveryId,
-                delivery.endpointId,
-                delivery.eventName,
-                delivery.receivedAtMs,
-                delivery.bodyHash,
-                payload,
-                "pending",
-                delivery.attempts,
-                "",
-                delivery.nextAttemptAtMs,
-                delivery.sourceIpHash
-            )
-            File.writeTo(Path(statusPath("pending", delivery.deliveryId)), webhookDeliveryToJson(stored).toJsonString().toArray())
-            WebhookQueueResult(true, "enqueued")
-        } catch (e: Exception) {
-            WebhookQueueResult(false, "queue_unavailable", diagnostic: hashRawPayload(e.message))
         }
     }
 
