@@ -78,7 +78,7 @@ private class GcmWebhookCountingGate {
     public func enteredCount(): Int64 { synchronized(this.lock) { this.entered } }
     public func waitEnteredAtLeast(expected: Int64): Bool {
         synchronized(this.lock) {
-            let _ = this.condition.waitUntil({=> this.entered >= expected}, timeout: Duration.second * 3)
+            let _ = this.condition.waitUntil({=> this.entered >= expected}, timeout: Duration.second * 5)
             this.entered >= expected
         }
     }
@@ -198,9 +198,10 @@ public class GitCodeWebhookETest {
         try {
             let isHealth = i % 2 == 0
             let response = if (isHealth) {
-                CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 1000))
+                NativeHttpSender(timeoutSeconds: 10).send(
+                    HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 10000))
             } else {
-                CurlHttpSender().send(
+                NativeHttpSender(timeoutSeconds: 10).send(
                     HttpRequestSpec(
                         "POST",
                         "http://127.0.0.1:${port}/webhooks/gitcode/main",
@@ -211,7 +212,7 @@ public class GitCodeWebhookETest {
                             ("X-GitCode-Delivery", "s1-b1-${i}")
                         ],
                         body: mrPayload(),
-                        timeoutMs: 1000
+                        timeoutMs: 10000
                     )
                 )
             }
@@ -1406,13 +1407,14 @@ public class GitCodeWebhookETest {
             }
             @Expect(gate.waitForLaunchWaiters(32), true)
             gate.releaseLaunch()
-            @Expect(gate.waitEnteredAtLeast(4), true)
-            @Expect(server.snapshot().activeRequestCount >= gate.enteredCount(), true)
+            @Expect(gate.waitEnteredAtLeast(32), true)
+            @Expect(gate.enteredCount(), 32)
+            @Expect(server.snapshot().activeRequestCount, 32)
             @Expect(gate.completedCount() < 32, true)
             stopFuture = Some(spawn { server.stop(timeoutMs: 1000) })
             @Expect(gcmWebhookWaitUntil({ => server.snapshot().listenerStatus == "stopped" }), true)
             let acceptedBeforeRelease = gate.enteredCount()
-            @Expect(acceptedBeforeRelease >= 4, true)
+            @Expect(acceptedBeforeRelease, 32)
             gate.release()
             let first = match (stopFuture) {
                 case Some(value) => value.get(Duration.second * 2)
