@@ -85,7 +85,11 @@ public func processWebhookBatch(
     maxItems!: Int64 = 20,
     eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>,
     ckbEventSinkSender!: ?HttpSender = None<HttpSender>,
-    pluginStdioMode!: Bool = false
+    pluginStdioMode!: Bool = false,
+    effectAcquire!: ?() -> Int64 = None<() -> Int64>,
+    effectValid!: ?(Int64) -> Bool = None<(Int64) -> Bool>,
+    effectRelease!: ?(Int64) -> Unit = None<(Int64) -> Unit>,
+    beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>
 ): WebhookBatchResult {
     if (!config.webhook.processor.enabled) {
         return WebhookBatchResult(true, "processor_disabled")
@@ -158,7 +162,21 @@ public func processWebhookBatch(
                     appendGcmRuntimeDiagnostic("ckb_event_sink_circuit_open", detail: "eventIdHash=${hashRawPayload(event.eventId)}")
                     CkbEventSinkSendResult(false, "transient_failure", errorCode: "circuit_open", diagnostic: "circuit_open", method: "POST", path: CKB_EVENT_SINK_REPOSITORY_CHANGED_PATH)
                 } else {
-                    sendRepositoryChangedEvent(config.ckbEventSink, event, sender: ckbEventSinkSender, pluginStdioMode: pluginStdioMode)
+                    let permit = acquireWebhookExternalEffectPermit(effectAcquire, effectValid, effectRelease)
+                    if (!permit.acquired) {
+                        CkbEventSinkSendResult(false, "transient_failure", errorCode: "shutdown_fenced", diagnostic: "shutdown_fenced", method: "POST", path: CKB_EVENT_SINK_REPOSITORY_CHANGED_PATH)
+                    } else {
+                        try {
+                            beforeExternalEffectForTest?()
+                            if (!permit.isValid()) {
+                                CkbEventSinkSendResult(false, "transient_failure", errorCode: "shutdown_fenced", diagnostic: "shutdown_fenced", method: "POST", path: CKB_EVENT_SINK_REPOSITORY_CHANGED_PATH)
+                            } else {
+                                sendRepositoryChangedEvent(config.ckbEventSink, event, sender: ckbEventSinkSender, pluginStdioMode: pluginStdioMode)
+                            }
+                        } finally {
+                            permit.release()
+                        }
+                    }
                 }
                 let auditStatus = if (sent.ok) {
                     sent.status
@@ -297,7 +315,17 @@ public func processWebhookBatch(
                             emailCache: runtime.maintainerEmailLookupCache
                         )
                         let _ = runtime.maintainerContextStore.put(maintainerContext)
-                        emitGcmAcceptedScanEvent("webhook-${sanitizeDeliveryIdForPath(delivery.deliveryId)}", parsed.event, writer, discussionContext: discussionContext, maintainerContext: Some<GcmMaintainerContext>(maintainerContext))
+                        let permit = acquireWebhookExternalEffectPermit(effectAcquire, effectValid, effectRelease)
+                        if (permit.acquired) {
+                            try {
+                                beforeExternalEffectForTest?()
+                                if (permit.isValid()) {
+                                    emitGcmAcceptedScanEvent("webhook-${sanitizeDeliveryIdForPath(delivery.deliveryId)}", parsed.event, writer, discussionContext: discussionContext, maintainerContext: Some<GcmMaintainerContext>(maintainerContext))
+                                }
+                            } finally {
+                                permit.release()
+                            }
+                        }
                     case None => ()
                 }
             }
@@ -333,6 +361,47 @@ public func processWebhookBatch(
         stateSaveBytes: saved.bytes,
         diagnostic: if (queueTransitionFailed) { queueTransitionDiagnostic } else { saved.diagnostic }
     )
+}
+
+private class WebhookExternalEffectPermit {
+    public let acquired: Bool
+    private let epoch: Int64
+    private let valid: ?(Int64) -> Bool
+    private let releaser: ?(Int64) -> Unit
+    private var released: Bool = false
+
+    public init(acquired: Bool, epoch: Int64, valid: ?(Int64) -> Bool, releaser: ?(Int64) -> Unit) {
+        this.acquired = acquired
+        this.epoch = epoch
+        this.valid = valid
+        this.releaser = releaser
+    }
+
+    public func isValid(): Bool {
+        if (!this.acquired || this.released) { return false }
+        match (this.valid) {
+            case Some(check) => check(this.epoch)
+            case None => true
+        }
+    }
+
+    public func release(): Unit {
+        if (!this.acquired || this.released) { return }
+        this.released = true
+        this.releaser?(this.epoch)
+    }
+}
+
+private func acquireWebhookExternalEffectPermit(
+    acquire: ?() -> Int64,
+    valid: ?(Int64) -> Bool,
+    release: ?(Int64) -> Unit
+): WebhookExternalEffectPermit {
+    let epoch = match (acquire) {
+        case Some(claim) => claim()
+        case None => 1
+    }
+    WebhookExternalEffectPermit(epoch > 0, epoch, valid, release)
 }
 
 private func recordWebhookQueueTransition(action: String, deliveryId: String, result: WebhookQueueResult): Bool {

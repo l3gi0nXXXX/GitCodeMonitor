@@ -1,11 +1,11 @@
 package gitcodemonitor
 
-import std.collection.ArrayList
+import std.collection.*
 import std.env.{getProcessId, getStdOut, getVariable}
 import std.fs.{File, OpenMode, Path, exists}
 import std.io.StringReader
-import std.sync.Mutex
-import std.time.DateTime
+import std.sync.*
+import std.time.*
 import stdx.encoding.json.{JsonObject, JsonValue}
 
 public class ServiceInitializeRequest {
@@ -515,29 +515,527 @@ private func readGcmPluginStdioLine(reader: StringReader<File>): Option<String> 
     }
 }
 
-private func shutdownGcmPluginRuntime(
-    runtime: RuntimeContainer,
-    state: MonitorState,
-    leasePath: ?String,
-    heartbeat: ?GcmPluginLeaseHeartbeatRuntime,
-    processorLoop: WebhookProcessorLoopRuntime,
-    listener: WebhookHttpServerRuntime,
-    reason!: String = "shutdown"
-): Unit {
-    appendGcmRuntimeDiagnostic("plugin_shutdown", detail: "reason=${reason.trimAscii()}")
-    heartbeat?.stop()
-    let _ = runtime.store.save(state)
-    match (leasePath) {
-        case Some(path) =>
-            let _ = markGcmPluginLeaseStopped(path, nowMs: DateTime.now().toUnixTimeStamp().toMilliseconds())
-        case None => ()
+public class GcmPluginShutdownResult {
+    public let ok: Bool
+    public let status: String
+    public let reason: String
+    public let listenerStatus: String
+    public let portReleased: Bool
+    public let processorStatus: String
+    public let heartbeatStatus: String
+    public let stateStatus: String
+    public let leaseStatus: String
+    public let durationMs: Int64
+
+    public init(
+        ok: Bool,
+        status: String,
+        reason: String,
+        listenerStatus: String,
+        portReleased: Bool,
+        processorStatus: String,
+        heartbeatStatus: String,
+        stateStatus: String,
+        leaseStatus: String,
+        durationMs: Int64
+    ) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.reason = redactServicePayload(reason.trimAscii()).text
+        this.listenerStatus = listenerStatus.trimAscii()
+        this.portReleased = portReleased
+        this.processorStatus = processorStatus.trimAscii()
+        this.heartbeatStatus = heartbeatStatus.trimAscii()
+        this.stateStatus = stateStatus.trimAscii()
+        this.leaseStatus = leaseStatus.trimAscii()
+        this.durationMs = durationMs
     }
-    processorLoop.stop()
-    listener.stop()
+}
+
+private class GcmPluginShutdownDeadline {
+    private let deadline: MonoTime
+    public init(timeoutMs: Int64) {
+        this.deadline = MonoTime.now() + Duration.millisecond * max(0, timeoutMs)
+    }
+    public func remainingMs(): Int64 {
+        let remaining = (this.deadline - MonoTime.now()).toMilliseconds()
+        if (remaining > 0) { remaining } else { 0 }
+    }
+}
+
+private class GcmShutdownAsyncStep {
+    private let action: () -> (Bool, String)
+    private let lock = Mutex()
+    private let settledCondition: Condition
+    private var started: Bool = false
+    private var settled: Bool = false
+    private var ok: Bool = false
+    private var status: String = "not_started"
+    private var worker: ?Future<Unit> = None<Future<Unit>>
+
+    public init(action: () -> (Bool, String)) {
+        this.action = action
+        synchronized(this.lock) {
+            this.settledCondition = this.lock.condition()
+        }
+    }
+
+    public func start(): Unit {
+        let shouldStart = synchronized(this.lock) {
+            if (this.started) { false } else {
+                this.started = true
+                true
+            }
+        }
+        if (!shouldStart) { return }
+        let future = spawn {
+            let result = try {
+                this.action()
+            } catch (e: Exception) {
+                (false, "step_failed_${redactServicePayload(e.message).rawHash}")
+            }
+            synchronized(this.lock) {
+                this.ok = result[0]
+                this.status = result[1].trimAscii()
+                this.settled = true
+                this.settledCondition.notifyAll()
+            }
+        }
+        synchronized(this.lock) {
+            this.worker = Some<Future<Unit>>(future)
+        }
+    }
+
+    public func wait(timeoutMs: Int64): (Bool, Bool, String) {
+        synchronized(this.lock) {
+            if (!this.settled && timeoutMs > 0) {
+                let _ = this.settledCondition.waitUntil({ => this.settled }, timeout: Duration.millisecond * timeoutMs)
+            }
+            (this.settled, this.ok, this.status)
+        }
+    }
+}
+
+private class GcmPluginShutdownCoordinator {
+    private let lock = Mutex()
+    private let settled: Condition
+    private var running: Bool = false
+    private var epoch: Int64 = 0
+    private var completedEpoch: Int64 = 0
+    private var lastResult: ?GcmPluginShutdownResult = None<GcmPluginShutdownResult>
+    private var terminalResult: ?GcmPluginShutdownResult = None<GcmPluginShutdownResult>
+    private var stateStep: ?GcmShutdownAsyncStep = None<GcmShutdownAsyncStep>
+    private var leaseStep: ?GcmShutdownAsyncStep = None<GcmShutdownAsyncStep>
+
+    public init() {
+        synchronized(this.lock) {
+            this.settled = this.lock.condition()
+        }
+    }
+
+    public func begin(timeoutMs: Int64): (Bool, Int64, ?GcmPluginShutdownResult) {
+        synchronized(this.lock) {
+            match (this.terminalResult) {
+                case Some(result) => return (false, this.epoch, Some<GcmPluginShutdownResult>(result))
+                case None => ()
+            }
+            if (!this.running) {
+                this.running = true
+                this.epoch++
+                return (true, this.epoch, None<GcmPluginShutdownResult>)
+            }
+            let observed = this.epoch
+            let _ = this.settled.waitUntil(
+                { => this.completedEpoch >= observed },
+                timeout: Duration.millisecond * max(0, timeoutMs)
+            )
+            if (this.completedEpoch >= observed) {
+                return (false, observed, this.lastResult)
+            }
+            (false, observed, None<GcmPluginShutdownResult>)
+        }
+    }
+
+    public func finish(epoch: Int64, result: GcmPluginShutdownResult): Unit {
+        synchronized(this.lock) {
+            if (this.running && this.epoch == epoch) {
+                this.running = false
+                this.completedEpoch = epoch
+                this.lastResult = Some<GcmPluginShutdownResult>(result)
+                if (result.ok) {
+                    this.terminalResult = Some<GcmPluginShutdownResult>(result)
+                }
+                this.settled.notifyAll()
+            }
+        }
+    }
+
+    public func runStateStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
+        let step = synchronized(this.lock) {
+            match (this.stateStep) {
+                case Some(existing) => existing
+                case None =>
+                    let created = GcmShutdownAsyncStep(action)
+                    this.stateStep = Some<GcmShutdownAsyncStep>(created)
+                    created
+            }
+        }
+        step.start()
+        let result = step.wait(timeoutMs)
+        if (result[0] && !result[1]) {
+            synchronized(this.lock) {
+                this.stateStep = None<GcmShutdownAsyncStep>
+            }
+        }
+        result
+    }
+
+    public func runLeaseStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
+        let step = synchronized(this.lock) {
+            match (this.leaseStep) {
+                case Some(existing) => existing
+                case None =>
+                    let created = GcmShutdownAsyncStep(action)
+                    this.leaseStep = Some<GcmShutdownAsyncStep>(created)
+                    created
+            }
+        }
+        step.start()
+        let result = step.wait(timeoutMs)
+        if (result[0] && !result[1]) {
+            synchronized(this.lock) {
+                this.leaseStep = None<GcmShutdownAsyncStep>
+            }
+        }
+        result
+    }
+}
+
+private class GcmPluginRuntimeLifecycle {
+    private let shutdown = GcmPluginShutdownCoordinator()
+
+    func beginShutdown(timeoutMs: Int64): (Bool, Int64, ?GcmPluginShutdownResult) {
+        this.shutdown.begin(timeoutMs)
+    }
+
+    func finishShutdown(epoch: Int64, result: GcmPluginShutdownResult): Unit {
+        this.shutdown.finish(epoch, result)
+    }
+
+    func runStateStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
+        this.shutdown.runStateStep(action, timeoutMs)
+    }
+
+    func runLeaseStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
+        this.shutdown.runLeaseStep(action, timeoutMs)
+    }
+}
+
+private class GcmPluginStateSaveFence {
+    private let epochLock = Mutex()
+    private let mutationLock = Mutex()
+    private var currentEpoch: Int64 = 0
+
+    public func claim(): Int64 {
+        synchronized(this.epochLock) {
+            this.currentEpoch++
+            this.currentEpoch
+        }
+    }
+
+    public func saveIfCurrent(epoch: Int64, action: () -> (Bool, String)): (Bool, String) {
+        synchronized(this.mutationLock) {
+            let current = synchronized(this.epochLock) { this.currentEpoch == epoch }
+            if (!current) { return (false, "state_instance_superseded") }
+            action()
+        }
+    }
+}
+
+private let gcmPluginStateSaveFenceRegistryLock = Mutex()
+private let gcmPluginStateSaveFences = HashMap<String, GcmPluginStateSaveFence>()
+
+private func claimGcmPluginStateSaveFence(path: String): (GcmPluginStateSaveFence, Int64) {
+    let normalized = path.trimAscii()
+    let fence = synchronized(gcmPluginStateSaveFenceRegistryLock) {
+        match (gcmPluginStateSaveFences.get(normalized)) {
+            case Some(existing) => existing
+            case None =>
+                let created = GcmPluginStateSaveFence()
+                gcmPluginStateSaveFences[normalized] = created
+                created
+        }
+    }
+    (fence, fence.claim())
+}
+
+class GcmPluginRuntimeInstance {
+    public let runtime: RuntimeContainer
+    public let state: MonitorState
+    public let leasePath: ?String
+    public let leaseIdentity: ?GcmPluginLease
+    public let heartbeat: ?GcmPluginLeaseHeartbeatRuntime
+    public let processorLoop: WebhookProcessorLoopRuntime
+    public let listener: WebhookHttpServerRuntime
+    private let lifecycle = GcmPluginRuntimeLifecycle()
+    private let stateSaveFence: GcmPluginStateSaveFence
+    private let stateSaveEpoch: Int64
+    private let beforeStateSaveFenceForTest: ?() -> Unit
+    private let insideStateSaveMutationForTest: ?() -> Unit
+
+    public init(
+        runtime: RuntimeContainer,
+        state: MonitorState,
+        leasePath: ?String,
+        heartbeat: ?GcmPluginLeaseHeartbeatRuntime,
+        processorLoop: WebhookProcessorLoopRuntime,
+        listener: WebhookHttpServerRuntime,
+        leaseIdentity!: ?GcmPluginLease = None<GcmPluginLease>,
+        beforeStateSaveFenceForTest!: ?() -> Unit = None<() -> Unit>,
+        insideStateSaveMutationForTest!: ?() -> Unit = None<() -> Unit>
+    ) {
+        this.runtime = runtime
+        this.state = state
+        this.leasePath = leasePath
+        this.heartbeat = heartbeat
+        this.processorLoop = processorLoop
+        this.listener = listener
+        let stateSaveClaim = claimGcmPluginStateSaveFence(runtime.config.statePath)
+        this.stateSaveFence = stateSaveClaim[0]
+        this.stateSaveEpoch = stateSaveClaim[1]
+        this.beforeStateSaveFenceForTest = beforeStateSaveFenceForTest
+        this.insideStateSaveMutationForTest = insideStateSaveMutationForTest
+        this.leaseIdentity = match (leaseIdentity) {
+            case Some(value) => Some<GcmPluginLease>(value)
+            case None => match (heartbeat) {
+                case Some(value) => Some<GcmPluginLease>(value.leaseIdentity())
+                case None => None<GcmPluginLease>
+            }
+        }
+    }
+
+    public func beginShutdown(timeoutMs: Int64): (Bool, Int64, ?GcmPluginShutdownResult) {
+        this.lifecycle.beginShutdown(timeoutMs)
+    }
+
+    public func finishShutdown(epoch: Int64, result: GcmPluginShutdownResult): Unit {
+        this.lifecycle.finishShutdown(epoch, result)
+    }
+
+    public func runStateStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
+        this.lifecycle.runStateStep(action, timeoutMs)
+    }
+
+    public func runLeaseStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
+        this.lifecycle.runLeaseStep(action, timeoutMs)
+    }
+
+    public func saveStateForShutdown(): (Bool, String) {
+        this.beforeStateSaveFenceForTest?()
+        this.stateSaveFence.saveIfCurrent(this.stateSaveEpoch, { =>
+            this.insideStateSaveMutationForTest?()
+            let saved = this.runtime.store.save(this.state)
+            (saved, if (saved) { "saved" } else { "state_flush_failed" })
+        })
+    }
+}
+
+func shutdownGcmPluginRuntime(
+    instance: GcmPluginRuntimeInstance,
+    reason!: String = "shutdown",
+    timeoutMs!: Int64 = 2500
+): GcmPluginShutdownResult {
+    let started = MonoTime.now()
+    let claim = instance.beginShutdown(timeoutMs)
+    if (!claim[0]) {
+        return match (claim[2]) {
+            case Some(result) => result
+            case None => GcmPluginShutdownResult(
+                false,
+                "cleanup_pending",
+                reason,
+                "shutdown_in_progress",
+                false,
+                "shutdown_in_progress",
+                "shutdown_in_progress",
+                "shutdown_in_progress",
+                "shutdown_in_progress",
+                (MonoTime.now() - started).toMilliseconds()
+            )
+        }
+    }
+    try {
+        let deadline = GcmPluginShutdownDeadline(timeoutMs)
+        appendGcmRuntimeDiagnostic("plugin_shutdown", detail: "reason=${reason.trimAscii()}")
+        let listenerBudget = min(500, deadline.remainingMs())
+        let listenerResult = instance.listener.stop(timeoutMs: listenerBudget)
+        appendGcmRuntimeDiagnostic("plugin_shutdown_listener_done", detail: "status=${listenerResult.status} serverClosed=${listenerResult.serverClosed} workerSettled=${listenerResult.workerSettled}")
+
+        let heartbeatResult = match (instance.heartbeat) {
+            case Some(value) => value.stop(timeoutMs: deadline.remainingMs())
+            case None => GcmPluginLeaseHeartbeatStopResult(true, "not_started", true)
+        }
+        appendGcmRuntimeDiagnostic("plugin_shutdown_heartbeat_done", detail: "status=${heartbeatResult.status} workerSettled=${heartbeatResult.workerSettled}")
+
+        let processorResult = instance.processorLoop.stop(timeoutMs: deadline.remainingMs())
+        appendGcmRuntimeDiagnostic("plugin_shutdown_processor_done", detail: "status=${processorResult.status} workerSettled=${processorResult.workerSettled}")
+
+        let cleanupReady = listenerResult.ok && heartbeatResult.workerSettled && processorResult.workerSettled
+        let stateRemaining = deadline.remainingMs()
+        let stateResult = if (!cleanupReady) {
+            (false, false, "cleanup_pending")
+        } else if (stateRemaining <= 0) {
+            (false, false, "shutdown_deadline_exhausted")
+        } else {
+            instance.runStateStep(
+                { => instance.saveStateForShutdown() },
+                max(1, stateRemaining / 2)
+            )
+        }
+        let stateSaved = stateResult[0] && stateResult[1]
+        let stateStatus = if (stateResult[0]) {
+            stateResult[2]
+        } else if (stateResult[2] == "cleanup_pending" || stateResult[2] == "shutdown_deadline_exhausted") {
+            stateResult[2]
+        } else {
+            "state_flush_timeout"
+        }
+        let leaseResult = match ((instance.leasePath, instance.leaseIdentity)) {
+            case (Some(path), Some(identity)) =>
+                if (!cleanupReady || !stateSaved) {
+                    GcmPluginLeaseIoResult(false, "cleanup_pending")
+                } else if (deadline.remainingMs() <= 0) {
+                    GcmPluginLeaseIoResult(false, "shutdown_deadline_exhausted")
+                } else {
+                    let stepped = instance.runLeaseStep(
+                        { =>
+                            let written = markGcmPluginLeaseStoppedIfIdentityMatches(
+                                path,
+                                identity,
+                                nowMs: DateTime.now().toUnixTimeStamp().toMilliseconds()
+                            )
+                            (written.ok, written.status)
+                        },
+                        deadline.remainingMs()
+                    )
+                    if (!stepped[0]) {
+                        GcmPluginLeaseIoResult(false, "lease_stop_timeout")
+                    } else {
+                        GcmPluginLeaseIoResult(stepped[1], stepped[2])
+                    }
+                }
+            case (Some(_), None) => GcmPluginLeaseIoResult(false, "missing_lease_identity")
+            case (None, _) => GcmPluginLeaseIoResult(true, "not_configured")
+        }
+        let ok = listenerResult.ok && heartbeatResult.ok && processorResult.ok && stateSaved && leaseResult.ok
+        let status = if (ok) { "stopped" } else { "cleanup_pending" }
+        appendGcmRuntimeDiagnostic(
+            "plugin_shutdown_done",
+            detail: "status=${status} listener=${listenerResult.status} processor=${processorResult.status} heartbeat=${heartbeatResult.status} state=${stateStatus} lease=${leaseResult.status}"
+        )
+        let result = GcmPluginShutdownResult(
+            ok,
+            status,
+            reason,
+            listenerResult.status,
+            listenerResult.portReleased,
+            processorResult.status,
+            heartbeatResult.status,
+            stateStatus,
+            leaseResult.status,
+            (MonoTime.now() - started).toMilliseconds()
+        )
+        instance.finishShutdown(claim[1], result)
+        result
+    } catch (e: Exception) {
+        let failure = GcmPluginShutdownResult(
+            false,
+            "cleanup_pending",
+            reason,
+            "shutdown_exception",
+            false,
+            "shutdown_exception",
+            "shutdown_exception",
+            "shutdown_exception",
+            "shutdown_exception",
+            (MonoTime.now() - started).toMilliseconds()
+        )
+        appendGcmRuntimeDiagnostic("plugin_shutdown_exception", detail: "errorHash=${redactServicePayload(e.message).rawHash}")
+        instance.finishShutdown(claim[1], failure)
+        failure
+    }
+}
+
+private class GcmPluginMainDebugOptions {
+    public let stdinPath: String
+    public let lineSink: ?GcmPluginLineSink
+    public let disableLease: Bool
+    public let leasePath: String
+    public let sessionId: String
+    public let parentPid: Int64
+    public init(stdinPath: String, lineSink: ?GcmPluginLineSink, disableLease: Bool, leasePath: String, sessionId: String, parentPid: Int64) {
+        this.stdinPath = stdinPath.trimAscii()
+        this.lineSink = lineSink
+        this.disableLease = disableLease
+        this.leasePath = leasePath.trimAscii()
+        this.sessionId = sessionId.trimAscii()
+        this.parentPid = parentPid
+    }
+}
+
+private let gcmPluginMainDebugLock = Mutex()
+private var gcmPluginMainDebugOptions = None<GcmPluginMainDebugOptions>
+
+public func gcmPluginMainForTest(
+    args: Array<String>,
+    stdinPath: String,
+    lineSink: GcmPluginLineSink,
+    disableLease!: Bool = true,
+    leasePath!: String = "",
+    sessionId!: String = "",
+    parentPid!: Int64 = 0
+): Int64 {
+    synchronized(gcmPluginMainDebugLock) {
+        gcmPluginMainDebugOptions = Some<GcmPluginMainDebugOptions>(GcmPluginMainDebugOptions(stdinPath, Some<GcmPluginLineSink>(lineSink), disableLease, leasePath, sessionId, parentPid))
+    }
+    try {
+        gcmPluginMain(args)
+    } finally {
+        synchronized(gcmPluginMainDebugLock) {
+            gcmPluginMainDebugOptions = None<GcmPluginMainDebugOptions>
+        }
+    }
+}
+
+func gcmPluginMainDebugEnv(name: String): ?String {
+    synchronized(gcmPluginMainDebugLock) {
+        match (gcmPluginMainDebugOptions) {
+            case Some(options) =>
+                if (options.disableLease) {
+                    None<String>
+                } else if (name == "METIS_SERVICE_PLUGIN_SESSION_ID" && !options.sessionId.isEmpty()) {
+                    Some<String>(options.sessionId)
+                } else if (name == "METIS_SERVICE_PLUGIN_LEASE_PATH" && !options.leasePath.isEmpty()) {
+                    Some<String>(options.leasePath)
+                } else if (name == "METIS_SERVICE_PLUGIN_PARENT_PID" && options.parentPid > 0) {
+                    Some<String>("${options.parentPid}")
+                } else {
+                    None<String>
+                }
+            case None => None<String>
+        }
+    }
 }
 
 public func gcmPluginMain(args: Array<String>): Int64 {
-    let writer = GcmPluginStdioWriter(GcmStdoutLineSink())
+    let debug = synchronized(gcmPluginMainDebugLock) { gcmPluginMainDebugOptions }
+    let writer = match (debug) {
+        case Some(options) => match (options.lineSink) {
+            case Some(sink) => GcmPluginStdioWriter(sink)
+            case None => GcmPluginStdioWriter(GcmStdoutLineSink())
+        }
+        case None => GcmPluginStdioWriter(GcmStdoutLineSink())
+    }
     let configRef = pluginArgValue(args, "--config") ?? pluginArgValue(args, "configRef") ?? defaultConfigPath()
     let bootstrap = initializeGcmPlugin(ServiceInitializeRequest(GCM_SERVICE_PROTOCOL_VERSION, configRef: configRef, hostApis: ["host.audit.append"]))
     if (!bootstrap.ok) {
@@ -559,7 +1057,11 @@ public func gcmPluginMain(args: Array<String>): Int64 {
     processorLoop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
     let startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
     var heartbeatRuntime: ?GcmPluginLeaseHeartbeatRuntime = None<GcmPluginLeaseHeartbeatRuntime>
-    let leasePath = match (buildGcmPluginLeaseFromEnv(loaded.config, startedAtMs)) {
+    let leaseFromEnv = match (debug) {
+        case Some(options) => if (options.disableLease) { None<(String, GcmPluginLease, Bool)> } else { buildGcmPluginLeaseFromEnv(loaded.config, startedAtMs) }
+        case None => buildGcmPluginLeaseFromEnv(loaded.config, startedAtMs)
+    }
+    let leasePath = match (leaseFromEnv) {
         case Some((leasePath, lease, _)) =>
             let _ = writeGcmPluginLease(leasePath, lease)
             let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease)
@@ -568,13 +1070,29 @@ public func gcmPluginMain(args: Array<String>): Int64 {
             Some<String>(leasePath)
         case None => None<String>
     }
+    let pluginRuntime = GcmPluginRuntimeInstance(
+        runtime,
+        state,
+        leasePath,
+        heartbeatRuntime,
+        processorLoop,
+        listener
+    )
     let initResult = buildGcmPluginInitializeResult(
         loaded.config,
         listenerSnapshot: Some<WebhookHttpServerSnapshot>(listener.snapshot()),
         processorSnapshot: Some<WebhookProcessorLoopSnapshot>(processorLoop.snapshot())
     )
     writer.writeFrame(ServiceFrame("response", "initialize", GCM_SERVICE_PLUGIN_ID, method: "initialize", payload: gcmInitializeResponsePayload(initResult)))
-    try (stdinFile = File(gcmPluginStdinPath(), OpenMode.Read)) {
+    let stdinPath = match (debug) {
+        case Some(options) => options.stdinPath
+        case None => ""
+    }
+    try (stdinFile = if (stdinPath.isEmpty()) {
+        File(gcmPluginStdinPath(), OpenMode.Read)
+    } else {
+        File(stdinPath, OpenMode.Read)
+    }) {
         let stdin = StringReader<File>(stdinFile)
         while (true) {
             match (readGcmPluginStdioLine(stdin)) {
@@ -595,17 +1113,17 @@ public func gcmPluginMain(args: Array<String>): Int64 {
                         startGcmScanJobWorker(handled.asyncJobId, loaded.config, runtime, state, jobs, writer)
                     }
                     if (handled.shouldStop) {
-                        shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener, reason: "stop_request")
+                        shutdownGcmPluginRuntime(pluginRuntime, reason: "stop_request")
                         return 0
                     }
                 case None =>
-                    shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener, reason: "stdin_eof")
+                    shutdownGcmPluginRuntime(pluginRuntime, reason: "stdin_eof")
                     return 0
             }
         }
     } catch (e: Exception) {
         appendGcmRuntimeDiagnostic("plugin_main_exception", detail: "errorHash=${redactServicePayload(e.message).rawHash}")
-        shutdownGcmPluginRuntime(runtime, state, leasePath, heartbeatRuntime, processorLoop, listener, reason: "main_loop_exception")
+        shutdownGcmPluginRuntime(pluginRuntime, reason: "main_loop_exception")
         return 2
     }
     0

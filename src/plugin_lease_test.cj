@@ -1,6 +1,9 @@
 package gitcodemonitor
 
+import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove}
+import std.posix.link
+import std.sync.AtomicBool
 import std.time.*
 import std.unittest.testmacro.*
 
@@ -86,6 +89,7 @@ public class GitCodeMonitorPluginLeaseTest {
 
         @Expect(written.ok, false)
         @Expect(written.status, "lease_write_failed")
+        @Expect(written.diagnostic, "lease_lock_owner_write_failed")
         @Expect(snapshot.status, "degraded")
         @Expect(snapshot.lastWriteStatus, "lease_write_failed")
         @Expect(snapshot.failureCount, 1)
@@ -208,7 +212,7 @@ public class GitCodeMonitorPluginLeaseTest {
     }
 
     @TestCase
-    public func oprN002WatchdogMarksOrphanAndBuildsEventFrame(): Unit {
+    public func oprN002WatchdogDetectsOrphanWithoutMutatingLeaseBeforeIngressClose(): Unit {
         let dir = tempDir("gcm-lease-n002")
         let path = dir.join("lease.json").toString()
         let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-n002", 101, 202, "127.0.0.1", 19084, 1000, 1000, "running", "")
@@ -219,13 +223,13 @@ public class GitCodeMonitorPluginLeaseTest {
         @Expect(tick.status, "orphan_detected")
         @Expect(tick.reason, "test_injected_orphan")
         let reloaded = readGcmPluginLease(path).lease
-        @Expect(reloaded.state, "orphan_detected")
-        @Expect(reloaded.orphanReason, "test_injected_orphan")
+        @Expect(reloaded.state, "running")
+        @Expect(reloaded.orphanReason, "")
         let frame = gcmPluginOrphanDetectedFrame(reloaded)
         @Expect(frame.frameType, "event")
         @Expect(frame.capabilityId, "gitcode.monitor.orphan_detected")
         @Expect(frame.payload.contains("\"sessionId\":\"session-n002\""), true)
-        @Expect(frame.payload.contains("\"orphanReason\":\"test_injected_orphan\""), true)
+        @Expect(frame.payload.contains("\"orphanReason\":\"\""), true)
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
     }
 
@@ -266,8 +270,8 @@ public class GitCodeMonitorPluginLeaseTest {
         @Expect(confirmed.status, "orphan_detected")
         @Expect(confirmed.reason, "parent_lost")
         let reloaded = readGcmPluginLease(path).lease
-        @Expect(reloaded.state, "orphan_detected")
-        @Expect(reloaded.orphanReason, "parent_lost")
+        @Expect(reloaded.state, "running")
+        @Expect(reloaded.orphanReason, "")
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
     }
 
@@ -314,6 +318,105 @@ public class GitCodeMonitorPluginLeaseTest {
     }
 
     @TestCase
+    public func s2N1LeaseMutationHardLinkLockFailsClosedAndReclaimsDeadOwner(): Unit {
+        let dir = tempDir("gcm-s2-n1-cross-process-lock")
+        let path = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-lock", 801, 202, "127.0.0.1", 19087, 1000, 1000, "running", "")
+        let lockPath = path + ".lock"
+        var ownerPath = ""
+        try {
+            @Expect(writeGcmPluginLease(path, lease).ok, true)
+
+            let livePid = getProcessId()
+            let liveStartedAt = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            let liveSequence: Int64 = 900001
+            ownerPath = path + ".lock-owner-${livePid}-${liveStartedAt}-${liveSequence}"
+            File.writeTo(Path(ownerPath), "${livePid}:${liveStartedAt}:${liveSequence}".toArray())
+            @Expect(link(ownerPath, lockPath), 0)
+            let liveStarted = MonoTime.now()
+            let blocked = writeGcmPluginLease(path, lease.withHeartbeat(2000))
+            @Expect(blocked.ok, false)
+            @Expect(blocked.status, "lease_lock_timeout")
+            @Expect((MonoTime.now() - liveStarted).toMilliseconds() >= 400, true)
+            @Expect((MonoTime.now() - liveStarted).toMilliseconds() < 1000, true)
+            @Expect(readGcmPluginLease(path).lease.lastHeartbeatMs, 1000)
+            remove(Path(lockPath))
+            remove(Path(ownerPath))
+
+            let deadPid: Int64 = 99999999
+            let deadStartedAt = liveStartedAt - 1000
+            let deadSequence: Int64 = 900002
+            ownerPath = path + ".lock-owner-${deadPid}-${deadStartedAt}-${deadSequence}"
+            File.writeTo(Path(ownerPath), "${deadPid}:${deadStartedAt}:${deadSequence}".toArray())
+            @Expect(link(ownerPath, lockPath), 0)
+            let reclaimed = writeGcmPluginLease(path, lease.withHeartbeat(3000))
+            @Expect(reclaimed.ok, true)
+            @Expect(readGcmPluginLease(path).lease.lastHeartbeatMs, 3000)
+            @Expect(exists(Path(lockPath)), false)
+            @Expect(exists(Path(ownerPath)), false)
+
+            ownerPath = path + ".lock-owner-malformed"
+            File.writeTo(Path(ownerPath), "invalid-owner-token-中文🙂".toArray())
+            @Expect(link(ownerPath, lockPath), 0)
+            let malformed = markGcmPluginLeaseStopped(path, nowMs: 4000)
+            @Expect(malformed.ok, false)
+            @Expect(malformed.status, "lease_lock_timeout")
+            @Expect(readGcmPluginLease(path).lease.state, "running")
+        } finally {
+            if (exists(Path(lockPath))) { try { remove(Path(lockPath)) } catch (_: Exception) { () } }
+            if (!ownerPath.isEmpty() && exists(Path(ownerPath))) { try { remove(Path(ownerPath)) } catch (_: Exception) { () } }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1StaleReclaimTokenFenceCannotRemoveReplacementLock(): Unit {
+        let dir = tempDir("gcm-s2-n1-stale-token-fence")
+        let path = dir.join("lease.json").toString()
+        let lockPath = path + ".lock"
+        let oldPid: Int64 = 99999991
+        let oldStartedAt: Int64 = 1000
+        let oldSequence: Int64 = 7001
+        let oldToken = "${oldPid}:${oldStartedAt}:${oldSequence}"
+        let oldOwnerPath = path + ".lock-owner-${oldPid}-${oldStartedAt}-${oldSequence}"
+        let replacementPid = getProcessId()
+        let replacementStartedAt: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        let replacementSequence: Int64 = 7002
+        let replacementToken = "${replacementPid}:${replacementStartedAt}:${replacementSequence}"
+        let replacementOwnerPath = path + ".lock-owner-${replacementPid}-${replacementStartedAt}-${replacementSequence}"
+        let hookRan = AtomicBool(false)
+        try {
+            let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-token-fence", 901, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+            @Expect(writeGcmPluginLease(path, lease).ok, true)
+            File.writeTo(Path(oldOwnerPath), oldToken.toArray())
+            @Expect(link(oldOwnerPath, lockPath), 0)
+            File.writeTo(Path(replacementOwnerPath), replacementToken.toArray())
+            let blocked = writeGcmPluginLeaseWithStaleReclaimHookForTest(
+                path,
+                lease.withHeartbeat(2000),
+                { =>
+                    if (!hookRan.load()) {
+                        hookRan.store(true)
+                        remove(Path(lockPath))
+                        @Expect(link(replacementOwnerPath, lockPath), 0)
+                    }
+                }
+            )
+            @Expect(hookRan.load(), true)
+            @Expect(blocked.ok, false)
+            @Expect(blocked.status, "lease_lock_timeout")
+            let observedToken = try { String.fromUtf8(File.readFrom(Path(lockPath))).trimAscii() } catch (_: Exception) { "invalid_token_encoding" }
+            @Expect(observedToken, replacementToken)
+            @Expect(readGcmPluginLease(path).lease.lastHeartbeatMs, 1000)
+        } finally {
+            for (candidate in [lockPath, oldOwnerPath, replacementOwnerPath]) {
+                if (exists(Path(candidate))) { try { remove(Path(candidate)) } catch (_: Exception) { () } }
+            }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
     public func p6WatchdogOrphanHandlerEmitsFrameAndStopsRuntimesWithoutExit(): Unit {
         // T-P6-U-001, T-P6-P-001
         let dir = tempDir("gcm-p6-orphan-helper")
@@ -321,6 +424,7 @@ public class GitCodeMonitorPluginLeaseTest {
         let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-helper", 101, 202, "127.0.0.1", 19087, 1000, 3000, "orphan_detected", "parent_lost")
         @Expect(writeGcmPluginLease(path, lease).ok, true)
         let config = defaultConfig()
+        config.statePath = dir.join("state.json").toString()
         let port = 19100 + (DateTime.now().toUnixTimeStamp().toNanoseconds() % 1000)
         config.webhook = WebhookReceiverConfig(
             enabled: true,
@@ -330,7 +434,9 @@ public class GitCodeMonitorPluginLeaseTest {
             endpoints: [WebhookEndpointConfig("main", "/webhooks/gitcode/main", token: "receiver-token")]
         )
         let queue = WebhookQueue(config.webhook.queueDir)
-        let processor = WebhookProcessorLoopRuntime(config, RuntimeContainer(config), MonitorState(), queue)
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let processor = WebhookProcessorLoopRuntime(config, runtime, state, queue)
         processor.start()
         let listener = WebhookHttpServerRuntime(config, queue)
         @Expect(listener.start().ok, true)
@@ -338,7 +444,18 @@ public class GitCodeMonitorPluginLeaseTest {
         let sink = GcmMemoryLineSink()
         let writer = GcmPluginStdioWriter(sink)
 
-        let handled = gcmPluginHandleOrphanForTest(path, writer, listener, processor)
+        let handled = gcmPluginHandleOrphanForTest(
+            writer,
+            GcmPluginRuntimeInstance(
+                runtime,
+                state,
+                Some<String>(path),
+                None<GcmPluginLeaseHeartbeatRuntime>,
+                processor,
+                listener,
+                leaseIdentity: Some<GcmPluginLease>(lease)
+            )
+        )
 
         @Expect(handled.orphanHandled, true)
         @Expect(handled.frameEmitted, true)

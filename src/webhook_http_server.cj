@@ -4,6 +4,7 @@ import std.collection.*
 import std.convert.Parsable
 import std.env.{getProcessId, getVariable}
 import std.fs.{Directory, File, Path, exists, OpenMode}
+import std.net.*
 import std.sync.*
 import std.time.*
 import stdx.log.*
@@ -67,6 +68,26 @@ public class WebhookHttpServerStartResult {
     }
 }
 
+public class WebhookHttpServerStopResult {
+    public let ok: Bool
+    public let status: String
+    public let serverClosed: Bool
+    public let workerSettled: Bool
+    public let portReleased: Bool
+    public let durationMs: Int64
+    public let snapshot: WebhookHttpServerSnapshot
+
+    public init(ok: Bool, status: String, serverClosed: Bool, workerSettled: Bool, durationMs: Int64, snapshot: WebhookHttpServerSnapshot, portReleased!: Bool = false) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.serverClosed = serverClosed
+        this.workerSettled = workerSettled
+        this.portReleased = portReleased
+        this.durationMs = durationMs
+        this.snapshot = snapshot
+    }
+}
+
 public class WebhookBodyReadResult {
     public let ok: Bool
     public let status: String
@@ -79,10 +100,77 @@ public class WebhookBodyReadResult {
     }
 }
 
+private class WebhookHttpServerCloseStep {
+    private let server: Server
+    private let beforeCloseForTest: ?() -> Unit
+    private let lock = Mutex()
+    private let settledCondition: Condition
+    private var started: Bool = false
+    private var settled: Bool = false
+    private var closed: Bool = false
+    private var diagnostic: String = ""
+    private var worker: ?Future<Unit> = None<Future<Unit>>
+
+    public init(server: Server, beforeCloseForTest: ?() -> Unit) {
+        this.server = server
+        this.beforeCloseForTest = beforeCloseForTest
+        synchronized(this.lock) {
+            this.settledCondition = this.lock.condition()
+        }
+    }
+
+    public func start(): Unit {
+        let shouldStart = synchronized(this.lock) {
+            if (this.started) { false } else {
+                this.started = true
+                true
+            }
+        }
+        if (!shouldStart) { return }
+        let future = spawn {
+            var closed = false
+            var diagnostic = ""
+            try {
+                this.beforeCloseForTest?()
+                this.server.close()
+                closed = true
+            } catch (e: Exception) {
+                diagnostic = redactServicePayload(e.message).rawHash
+            }
+            synchronized(this.lock) {
+                this.closed = closed
+                this.diagnostic = diagnostic
+                this.settled = true
+                this.settledCondition.notifyAll()
+            }
+        }
+        synchronized(this.lock) {
+            this.worker = Some<Future<Unit>>(future)
+        }
+    }
+
+    public func wait(timeoutMs: Int64): (Bool, Bool, String) {
+        synchronized(this.lock) {
+            if (!this.settled && timeoutMs > 0) {
+                let _ = this.settledCondition.waitUntil({=> this.settled}, timeout: Duration.millisecond * timeoutMs)
+            }
+            (this.settled, this.closed, this.diagnostic)
+        }
+    }
+
+    public func failed(): Bool {
+        synchronized(this.lock) { this.settled && !this.closed }
+    }
+}
+
 public class WebhookHttpServerRuntime {
     private let config: MonitorConfig
     private let queue: WebhookQueue
     private let lock = Mutex()
+    private let bindLock = Mutex()
+    private let bindCondition: Condition
+    private let beforeCloseForTest: ?() -> Unit
+    private let beforeResponseForTest: ?() -> Unit
     private let stopRequested = AtomicBool(false)
     private var server: Option<Server> = None
     private var serveWorker: Option<Future<Unit>> = None
@@ -98,14 +186,33 @@ public class WebhookHttpServerRuntime {
     private var activeRequestCount: Int64 = 0
     private var serveWorkerDone: Bool = true
     private var stopBounded: Bool = true
+    private var listenerGeneration: Int64 = 0
+    private var stopGate: Bool = false
+    private var closeStep: ?WebhookHttpServerCloseStep = None<WebhookHttpServerCloseStep>
+    private var closingServer: ?Server = None<Server>
+    private var bindGeneration: Int64 = 0
+    private var bindStatus: String = "idle"
+    private var bindDiagnostic: String = ""
 
-    public init(config: MonitorConfig, queue: WebhookQueue) {
+    public init(
+        config: MonitorConfig,
+        queue: WebhookQueue,
+        beforeCloseForTest!: ?() -> Unit = None<() -> Unit>,
+        beforeResponseForTest!: ?() -> Unit = None<() -> Unit>
+    ) {
         this.config = config
         this.queue = queue
+        this.beforeCloseForTest = beforeCloseForTest
+        this.beforeResponseForTest = beforeResponseForTest
+        synchronized(this.bindLock) {
+            this.bindCondition = this.bindLock.condition()
+        }
     }
 
     public func start(): WebhookHttpServerStartResult {
-        appendGcmListenerDiagnostic("start_enter", detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port} enabled=${this.config.webhook.enabled}")
+        appendGcmListenerDiagnostic("start_enter",
+            detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port} enabled=${this.config.webhook.enabled}")
+        var startedGeneration: Int64 = 0
         synchronized(this.lock) {
             if (!this.config.webhook.enabled) {
                 this.listenerStatus = "disabled"
@@ -121,13 +228,27 @@ public class WebhookHttpServerRuntime {
             }
             if (this.server.isSome()) {
                 appendGcmListenerDiagnostic("start_already_started")
-                return WebhookHttpServerStartResult(true, "already_started", snapshot: this.snapshotLocked())
+                let alreadyListening = this.listenerStatus == "listening"
+                return WebhookHttpServerStartResult(alreadyListening,
+                    if (alreadyListening) {
+                        "already_started"
+                    } else {
+                        "starting"
+                    }, snapshot: this.snapshotLocked())
+            }
+            if (this.stopGate) {
+                return WebhookHttpServerStartResult(false, "stopping", snapshot: this.snapshotLocked())
             }
             try {
-                appendGcmListenerDiagnostic("server_build_enter", detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port}")
+                appendGcmListenerDiagnostic("server_build_enter",
+                    detail: "bind=${this.config.webhook.bindHost}:${this.config.webhook.port}")
+                this.listenerGeneration++
+                let generation = this.listenerGeneration
+                this.beginBindAttempt(generation)
                 let s = ServerBuilder()
                     .addr(this.config.webhook.bindHost)
                     .port(UInt16(this.config.webhook.port))
+                    .afterBind({=> this.completeBindAttempt(generation, "bound")})
                     .build()
                 s.logger.level = LogLevel.OFF
                 appendGcmListenerDiagnostic("server_build_done")
@@ -142,7 +263,7 @@ public class WebhookHttpServerRuntime {
                 })
                 this.server = Some<Server>(s)
                 this.stopRequested.store(false)
-                this.listenerStatus = "listening"
+                this.listenerStatus = "starting"
                 this.startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
                 this.lastError = ""
                 this.serveWorkerDone = false
@@ -162,7 +283,13 @@ public class WebhookHttpServerRuntime {
                             diagnostic = redactServicePayload(e.message).rawHash
                         }
                     }
+                    this.completeBindAttempt(generation, if (failed) {
+                        "failed"
+                    } else {
+                        "stopped"
+                    }, diagnostic: diagnostic)
                     synchronized(this.lock) {
+                        if (this.listenerGeneration != generation) { return }
                         this.serveWorkerDone = true
                         this.serveWorker = None<Future<Unit>>
                         this.server = None<Server>
@@ -176,51 +303,142 @@ public class WebhookHttpServerRuntime {
                     appendGcmListenerDiagnostic("serve_worker_done", detail: "failed=${failed}")
                 }
                 this.serveWorker = Some<Future<Unit>>(worker)
-                appendGcmListenerDiagnostic("start_listening")
-                WebhookHttpServerStartResult(true, "listening", snapshot: this.snapshotLocked())
+                startedGeneration = generation
             } catch (e: Exception) {
                 this.listenerStatus = "degraded"
                 this.lastError = redactServicePayload(e.message).rawHash
                 appendGcmListenerDiagnostic("start_bind_failed", detail: "errorHash=${this.lastError}")
-                WebhookHttpServerStartResult(false, "bind_failed", snapshot: this.snapshotLocked())
+                return WebhookHttpServerStartResult(false, "bind_failed", snapshot: this.snapshotLocked())
             }
+        }
+        let bindResult = this.waitBindAttempt(startedGeneration, 500)
+        if (bindResult[0] == "bound") {
+            return synchronized(this.lock) {
+                if (this.listenerGeneration == startedGeneration && this.server.isSome() && !this.serveWorkerDone) {
+                    this.listenerStatus = "listening"
+                    appendGcmListenerDiagnostic("start_listening")
+                    WebhookHttpServerStartResult(true, "listening", snapshot: this.snapshotLocked())
+                } else {
+                    this.listenerStatus = "degraded"
+                    this.lastError = "listener_stopped_before_ready"
+                    WebhookHttpServerStartResult(false, "bind_failed", snapshot: this.snapshotLocked())
+                }
+            }
+        }
+        let failedStatus = if (bindResult[0] == "pending") {
+            "bind_timeout"
+        } else {
+            "bind_failed"
+        }
+        let _ = this.stop(timeoutMs: 500)
+        synchronized(this.lock) {
+            if (this.listenerGeneration == startedGeneration) {
+                this.listenerStatus = "degraded"
+                this.lastError = if (!bindResult[1].isEmpty()) {
+                    bindResult[1]
+                } else {
+                    failedStatus
+                }
+            }
+            WebhookHttpServerStartResult(false, failedStatus, snapshot: this.snapshotLocked())
         }
     }
 
-    public func stop(): Unit {
+    public func stop(timeoutMs!: Int64 = 500): WebhookHttpServerStopResult {
+        let stopStarted = MonoTime.now()
+        let deadline = stopStarted + Duration.millisecond * max(0, timeoutMs)
         let current = synchronized(this.lock) {
             let s = this.server
             let worker = this.serveWorker
             let status = this.listenerStatus
             let serveDone = this.serveWorkerDone
+            let generation = this.listenerGeneration
+            this.stopGate = true
             this.server = None<Server>
+            if (s.isSome()) { this.closingServer = s }
             this.stopRequested.store(true)
             if (this.listenerStatus == "listening") { this.listenerStatus = "stopped" }
-            (s, worker, status, serveDone)
+            let step = match ((this.closeStep, s)) {
+                case (Some(existing), _) =>
+                    if (existing.failed()) {
+                        match (this.closingServer) {
+                            case Some(value) =>
+                                let created = WebhookHttpServerCloseStep(value, this.beforeCloseForTest)
+                                this.closeStep = Some<WebhookHttpServerCloseStep>(created)
+                                Some<WebhookHttpServerCloseStep>(created)
+                            case None => Some<WebhookHttpServerCloseStep>(existing)
+                        }
+                    } else {
+                        Some<WebhookHttpServerCloseStep>(existing)
+                    }
+                case (None, Some(value)) =>
+                    let created = WebhookHttpServerCloseStep(value, this.beforeCloseForTest)
+                    this.closeStep = Some<WebhookHttpServerCloseStep>(created)
+                    Some<WebhookHttpServerCloseStep>(created)
+                case (None, None) => None<WebhookHttpServerCloseStep>
+            }
+            (s, worker, status, serveDone, generation, step, this.closingServer.isSome())
         }
         appendGcmListenerDiagnostic("stop_enter", detail: "serverPresent=${current[0].isSome()} workerPresent=${current[1].isSome()} statusBefore=${current[2]} serveWorkerDoneBefore=${current[3]}")
-        let closeStarted = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        var serverClosed = current[0].isNone()
         appendGcmListenerDiagnostic("stop_server_close_enter", detail: "serverPresent=${current[0].isSome()}")
-        try {
-            current[0]?.close()
-            let closeEnded = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            appendGcmListenerDiagnostic("stop_server_close_done", detail: "durationMs=${if (closeEnded >= closeStarted) { closeEnded - closeStarted } else { 0 }}")
-        } catch (e: Exception) {
-            let closeEnded = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            appendGcmListenerDiagnostic("stop_server_close_exception", detail: "durationMs=${if (closeEnded >= closeStarted) { closeEnded - closeStarted } else { 0 }} errorHash=${redactServicePayload(e.message).rawHash}")
+        current[5]?.start()
+        let closeRemaining = max(0, (deadline - MonoTime.now()).toMilliseconds())
+        let closeResult = match (current[5]) {
+            case Some(step) => step.wait(closeRemaining)
+            case None => (true, true, "")
         }
-        appendGcmListenerDiagnostic("stop_worker_cancel_enter", detail: "workerPresent=${current[1].isSome()}")
-        current[1]?.cancel()
-        appendGcmListenerDiagnostic("stop_worker_cancel_done")
-        appendGcmListenerDiagnostic("stop_wait_worker_enter", detail: "timeoutMs=500")
-        let bounded = this.waitServeWorkerDone(500)
+        serverClosed = closeResult[0] && closeResult[1]
+        if (!serverClosed) {
+            synchronized(this.lock) {
+                if (this.listenerGeneration == current[4]) {
+                    this.listenerStatus = "degraded"
+                    this.lastError = if (!closeResult[0]) { "listener_close_timeout" } else { closeResult[2] }
+                }
+            }
+        }
+        let boundedTimeout = max(0, (deadline - MonoTime.now()).toMilliseconds())
+        appendGcmListenerDiagnostic("stop_wait_worker_enter", detail: "timeoutMs=${boundedTimeout}")
+        let bounded = this.waitServeWorkerDone(boundedTimeout)
         appendGcmListenerDiagnostic("stop_wait_worker_done", detail: "bounded=${bounded}")
+        let portReleased = if (serverClosed && bounded) {
+            this.verifyPortReleased(current[4], current[6], deadline)
+        } else {
+            false
+        }
         synchronized(this.lock) {
             this.stopBounded = bounded
             if (!bounded) {
                 this.lastError = "serve_worker_stop_timeout"
             }
+            if (this.listenerGeneration == current[4] && serverClosed && bounded && portReleased) {
+                this.closeStep = None<WebhookHttpServerCloseStep>
+                this.closingServer = None<Server>
+                this.stopGate = false
+            }
         }
+        let snapshot = this.snapshot()
+        let alreadyStopped = current[0].isNone() && current[1].isNone() && current[3]
+        let status = if (!serverClosed) {
+            "listener_close_failed"
+        } else if (!bounded) {
+            "worker_stop_timeout"
+        } else if (!portReleased) {
+            "port_release_unverified"
+        } else if (alreadyStopped) {
+            "already_stopped"
+        } else {
+            "stopped"
+        }
+        WebhookHttpServerStopResult(
+            serverClosed && bounded && portReleased,
+            status,
+            serverClosed,
+            bounded,
+            (MonoTime.now() - stopStarted).toMilliseconds(),
+            snapshot,
+            portReleased: portReleased
+        )
     }
 
     public func snapshot(): WebhookHttpServerSnapshot {
@@ -234,6 +452,7 @@ public class WebhookHttpServerRuntime {
         synchronized(this.lock) {
             this.activeRequestCount++
         }
+        this.beforeResponseForTest?()
         let response = handleWebhookHealthzRequest()
         try {
             this.writeWebhookHttpResponse(ctx, response)
@@ -250,6 +469,7 @@ public class WebhookHttpServerRuntime {
         synchronized(this.lock) {
             this.activeRequestCount++
         }
+        this.beforeResponseForTest?()
         try {
             let read = readWebhookRequestBody(ctx, this.config.webhook.maxBodyBytes + 1)
             let response = if (read.ok) {
@@ -331,9 +551,12 @@ public class WebhookHttpServerRuntime {
     }
 
     private func waitServeWorkerDone(timeoutMs: Int64): Bool {
-        let boundedTimeout = if (timeoutMs <= 0) { 1 } else { timeoutMs }
-        let deadline = DateTime.now().toUnixTimeStamp().toMilliseconds() + boundedTimeout
-        while (DateTime.now().toUnixTimeStamp().toMilliseconds() <= deadline) {
+        let boundedTimeout = max(0, timeoutMs)
+        if (boundedTimeout == 0) {
+            return synchronized(this.lock) { this.serveWorkerDone }
+        }
+        let deadline = MonoTime.now() + Duration.millisecond * boundedTimeout
+        while (MonoTime.now() <= deadline) {
             let done = synchronized(this.lock) {
                 this.serveWorkerDone
             }
@@ -343,6 +566,70 @@ public class WebhookHttpServerRuntime {
         synchronized(this.lock) {
             this.serveWorkerDone
         }
+    }
+
+    private func beginBindAttempt(generation: Int64): Unit {
+        synchronized(this.bindLock) {
+            this.bindGeneration = generation
+            this.bindStatus = "pending"
+            this.bindDiagnostic = ""
+        }
+    }
+
+    private func completeBindAttempt(generation: Int64, status: String, diagnostic!: String = ""): Unit {
+        synchronized(this.bindLock) {
+            if (this.bindGeneration != generation || this.bindStatus != "pending") {
+                return
+            }
+            this.bindStatus = status
+            this.bindDiagnostic = diagnostic
+            this.bindCondition.notifyAll()
+        }
+    }
+
+    private func waitBindAttempt(generation: Int64, timeoutMs: Int64): (String, String) {
+        synchronized(this.bindLock) {
+            if (this.bindGeneration == generation && this.bindStatus == "pending" && timeoutMs > 0) {
+                let _ = this
+                    .bindCondition
+                    .waitUntil(
+                        {=> this.bindGeneration != generation || this.bindStatus != "pending"},
+                        timeout: Duration.millisecond * timeoutMs
+                    )
+            }
+            if (this.bindGeneration != generation) {
+                return ("superseded", "")
+            }
+            (this.bindStatus, this.bindDiagnostic)
+        }
+    }
+
+    private func verifyPortReleased(expectedGeneration: Int64, hadServer: Bool, deadline: MonoTime): Bool {
+        if (!hadServer || !this.config.webhook.enabled) { return true }
+        let host = this.config.webhook.bindHost.trimAscii()
+        if (host != "127.0.0.1" && host != "localhost" && host != "::1") { return false }
+        while (MonoTime.now() < deadline) {
+            let identityMatches = synchronized(this.lock) {
+                this.listenerGeneration == expectedGeneration && this.stopGate && this.server.isNone()
+            }
+            if (!identityMatches) { return false }
+            var rebound = false
+            try (socket = TcpServerSocket(bindAt: IPSocketAddress(host, UInt16(this.config.webhook.port)))) {
+                socket.bind()
+                rebound = true
+            } catch (_: Exception) {
+                rebound = false
+            }
+            if (rebound) {
+                return synchronized(this.lock) {
+                    this.listenerGeneration == expectedGeneration && this.stopGate && this.server.isNone()
+                }
+            }
+            let remainingMs = max(0, (deadline - MonoTime.now()).toMilliseconds())
+            if (remainingMs <= 0) { break }
+            try { sleep(Duration.millisecond * min(5, remainingMs)) } catch (_: Exception) { () }
+        }
+        false
     }
 }
 
@@ -375,7 +662,11 @@ public func appendGcmRuntimeDiagnostic(phase: String, detail!: String = ""): Uni
 }
 
 private func gcmRuntimeDiagnosticPath(): String {
-    let leasePath = match (getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")) {
+    let configuredLeasePath = match (gcmPluginMainDebugEnv("METIS_SERVICE_PLUGIN_LEASE_PATH")) {
+        case Some(value) => Some<String>(value)
+        case None => getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")
+    }
+    let leasePath = match (configuredLeasePath) {
         case Some(value) => value.trimAscii()
         case None => ""
     }
@@ -452,11 +743,20 @@ public func collectWebhookHeaders(ctx: HttpContext): Array<(String, String)> {
 }
 
 public func webhookRequestRemoteAddress(ctx: HttpContext): String {
-    (ctx.request.headers.getFirst("X-Forwarded-For") ??
-        ctx.request.headers.getFirst("x-forwarded-for") ??
-        ctx.request.headers.getFirst("X-Real-IP") ??
-        ctx.request.headers.getFirst("x-real-ip") ??
-        "").trimAscii()
+    (ctx
+        .request
+        .headers
+        .getFirst("X-Forwarded-For") ?? ctx
+        .request
+        .headers
+        .getFirst("x-forwarded-for") ?? ctx
+        .request
+        .headers
+        .getFirst("X-Real-IP") ?? ctx
+        .request
+        .headers
+        .getFirst("x-real-ip") ?? "")
+        .trimAscii()
 }
 
 public func readWebhookRequestBody(ctx: HttpContext, maxBytes: Int64): WebhookBodyReadResult {
