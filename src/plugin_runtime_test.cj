@@ -2,6 +2,7 @@ package gitcodemonitor
 
 import std.fs.{Directory, File, Path, exists, remove}
 import std.net.*
+import std.process.*
 import std.sync.*
 import std.time.*
 import std.unittest.testmacro.*
@@ -205,6 +206,7 @@ public class GitCodeMonitorPluginRuntimeTest {
         let instance = GcmPluginRuntimeInstance(runtime, state, Some<String>(leasePath),
             Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat), processor, listener)
         var shutdownFuture = None<Future<GcmPluginShutdownResult>>
+        var shutdownResult = None<GcmPluginShutdownResult>
         try {
             @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
             @Expect(listener.start().ok, true)
@@ -222,7 +224,9 @@ public class GitCodeMonitorPluginRuntimeTest {
         } finally {
             heartbeatLatch.release()
             match (shutdownFuture) {
-                case Some(value) => try { let _ = value.get(Duration.second * 3) } catch (_: Exception) { () }
+                case Some(value) => try {
+                    shutdownResult = Some<GcmPluginShutdownResult>(value.get(Duration.second * 3))
+                } catch (_: Exception) { () }
                 case None => ()
             }
             heartbeat.stop()
@@ -230,6 +234,22 @@ public class GitCodeMonitorPluginRuntimeTest {
             listener.stop()
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
+        match (shutdownResult) {
+            case Some(result) =>
+                @Expect(result.ok, true)
+                @Expect(result.status, "stopped")
+                @Expect(result.listenerStatus, "stopped")
+                @Expect(result.portReleased, true)
+                @Expect(result.heartbeatStatus, "stopped")
+                @Expect(result.processorStatus == "stopped" || result.processorStatus == "not_started", true)
+                @Expect(result.stateStatus, "saved")
+                @Expect(result.leaseStatus, "ok")
+            case None => @Expect(false, true)
+        }
+        let listenerSnapshot = listener.snapshot()
+        @Expect(listenerSnapshot.activeRequestCount, 0)
+        @Expect(listenerSnapshot.serveWorkerDone, true)
+        @Expect(gcmShutdownCanBindPort(port), true)
     }
 
     @TestCase
@@ -456,6 +476,7 @@ public class GitCodeMonitorPluginRuntimeTest {
             let configPath = dir.join("config.json").toString()
             let statePath = dir.join("state.json").toString()
             let stdinPath = dir.join("stdin.txt").toString()
+            let leasePath = dir.join("lease.json").toString()
             writeConfig(
                 configPath,
                 text: "{" +
@@ -479,7 +500,15 @@ public class GitCodeMonitorPluginRuntimeTest {
                 File.writeTo(Path(stdinPath), "".toArray())
             }
             try {
-                @Expect(gcmPluginMainForTest(["--config", configPath], stdinPath, sink), 0)
+                @Expect(gcmPluginMainForTest(
+                    ["--config", configPath],
+                    stdinPath,
+                    sink,
+                    disableLease: false,
+                    leasePath: leasePath,
+                    sessionId: "session-s1-p1-${mode}",
+                    parentPid: 202
+                ), 0)
                 @Expect(sink.lines.size, if (mode == "stop") { 2 } else { 1 })
                 for (line in sink.lines) {
                     @Expect(decodeServiceFrame(line).ok, true)
@@ -490,6 +519,35 @@ public class GitCodeMonitorPluginRuntimeTest {
                     @Expect(decodeServiceFrame(sink.lines[1]).frame.correlationId, "corr-s1-p1-stop")
                 }
                 @Expect(gcmShutdownPortAcceptsHealth(port), false)
+                @Expect(gcmShutdownCanBindPort(port), true)
+                let stateBytes = File.readFrom(Path(statePath))
+                let decodedState = try { String.fromUtf8(stateBytes) } catch (_: Exception) { "" }
+                @Expect(decodedState.isEmpty(), false)
+                let stoppedLease = readGcmPluginLease(leasePath)
+                @Expect(stoppedLease.ok, true)
+                @Expect(stoppedLease.lease.sessionId, "session-s1-p1-${mode}")
+                @Expect(stoppedLease.lease.port, port)
+                @Expect(stoppedLease.lease.state, "stopped")
+                let diagnosticsPath = dir.join("listener-diagnostics.log")
+                let diagnostics = try { String.fromUtf8(File.readFrom(diagnosticsPath)) } catch (_: Exception) { "" }
+                var listenerPhase: Int64 = -1
+                var heartbeatPhase: Int64 = -1
+                var processorPhase: Int64 = -1
+                var donePhase: Int64 = -1
+                var phaseIndex: Int64 = 0
+                for (line in diagnostics.split("\n")) {
+                    if (line.contains("phase=plugin_shutdown_listener_done")) { listenerPhase = phaseIndex }
+                    if (line.contains("phase=plugin_shutdown_heartbeat_done")) { heartbeatPhase = phaseIndex }
+                    if (line.contains("phase=plugin_shutdown_processor_done")) { processorPhase = phaseIndex }
+                    if (line.contains("phase=plugin_shutdown_done")) { donePhase = phaseIndex }
+                    phaseIndex++
+                }
+                @Expect(listenerPhase >= 0, true)
+                @Expect(listenerPhase < heartbeatPhase, true)
+                @Expect(heartbeatPhase < processorPhase, true)
+                @Expect(processorPhase < donePhase, true)
+                @Expect(diagnostics.contains("fake-s1-token"), false)
+                @Expect(diagnostics.contains("/Users/"), false)
             } finally {
                 try { remove(dir, recursive: true) } catch (_: Exception) { () }
             }
@@ -567,7 +625,10 @@ public class GitCodeMonitorPluginRuntimeTest {
             beforeTickForTest: Some<() -> Unit>({=> processorLatch.block()})
         )
         let leasePath = dir.join("lease.json").toString()
-        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s1-n1", 601, 202, "127.0.0.1", port, 1000, 1000, "orphan_detected", "parent_lost")
+        var fullPayload = ""
+        for (_ in 0..400) { fullPayload += "敏感正文中文🙂" }
+        let unsafeReason = "Authorization: Bearer fake-secret C:\\Users\\private\\.gcm\\config.json /Users/private/.gcm/config.json ${fullPayload}"
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s1-n1", 601, 202, "127.0.0.1", port, 1000, 1000, "orphan_detected", unsafeReason)
         let sink = GcmMemoryLineSink()
         let writer = GcmPluginStdioWriter(sink)
         let instance = GcmPluginRuntimeInstance(
@@ -601,6 +662,24 @@ public class GitCodeMonitorPluginRuntimeTest {
             @Expect(sink.lines.size, 1)
             @Expect(decodeServiceFrame(sink.lines[0]).ok, true)
             @Expect(sink.lines[0].contains("/Users/"), false)
+            @Expect(sink.lines[0].contains("Authorization"), false)
+            @Expect(sink.lines[0].contains("Bearer"), false)
+            @Expect(sink.lines[0].contains("C:\\Users\\private"), false)
+            @Expect(sink.lines[0].contains("fake-secret"), false)
+            @Expect(sink.lines[0].contains(fullPayload), false)
+            let safePayload = gcmPluginOrphanDetectedPayload(GcmPluginLease(
+                GCM_SERVICE_PLUGIN_ID,
+                "session-s1-n1-safe",
+                602,
+                202,
+                "127.0.0.1",
+                port,
+                1001,
+                1001,
+                "orphan_detected",
+                "父进程退出🙂"
+            ))
+            @Expect(safePayload.contains("父进程退出🙂"), true)
         } finally {
             processorLatch.release()
             match (orphanFuture) {
@@ -674,7 +753,10 @@ public class GitCodeMonitorPluginRuntimeTest {
     public func s2N1TimedOutHeartbeatCannotOverwriteReplacementLease(): Unit {
         let dir = tempRuntimeDir("gcm-s2-n1-heartbeat-fence")
         let leasePath = dir.join("lease.json").toString()
-        let oldLease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-old", 401, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let oldOwner = launch("/bin/sh", ["-c", "sleep 30"], stdIn: ProcessRedirect.Discard,
+            stdOut: ProcessRedirect.Discard, stdErr: ProcessRedirect.Discard)
+        let oldOwnerPid = oldOwner.pid
+        let oldLease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-old", oldOwnerPid, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
         let replacement = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-new", 402, 202, "127.0.0.1", 0, 2000, 2000, "running", "")
         let latch = GcmShutdownTestLatch()
         let heartbeat = GcmPluginLeaseHeartbeatRuntime(
@@ -740,8 +822,13 @@ public class GitCodeMonitorPluginRuntimeTest {
         } finally {
             latch.release()
             let _ = heartbeat.stop(timeoutMs: 500)
+            if (oldOwner.isAlive()) {
+                try { oldOwner.terminate(force: true) } catch (_: Exception) { () }
+            }
+            try { let _ = oldOwner.wait(timeout: Duration.second) } catch (_: Exception) { () }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
+        @Expect(gcmShutdownWaitUntil({ => !gcmProcessExists(oldOwnerPid) }), true)
     }
 
     @TestCase
@@ -797,6 +884,82 @@ public class GitCodeMonitorPluginRuntimeTest {
                 case None => ()
             }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1TimedOutStateStepCannotOverwriteNewRuntimeInstance(): Unit {
+        for (mode in ["before_fence", "inside_mutation"]) {
+            let dir = tempRuntimeDir("gcm-s2-n1-state-epoch-${mode}")
+            let statePath = dir.join("state.json").toString()
+            let config = defaultConfig()
+            config.statePath = statePath
+            config.webhook = WebhookReceiverConfig(enabled: false, queueDir: dir.join("queue").toString())
+            let oldRuntime = RuntimeContainer(config)
+            let oldState = MonitorState()
+            oldState.addAudit(AuditRecord("old-中文🙂-${mode}", status: "accepted", reason: "旧状态"))
+            let oldQueue = WebhookQueue(config.webhook.queueDir)
+            let oldLatch = GcmShutdownTestLatch()
+            let oldInstance = GcmPluginRuntimeInstance(
+                oldRuntime,
+                oldState,
+                None<String>,
+                None<GcmPluginLeaseHeartbeatRuntime>,
+                WebhookProcessorLoopRuntime(config, oldRuntime, oldState, oldQueue),
+                WebhookHttpServerRuntime(config, oldQueue),
+                beforeStateSaveFenceForTest: if (mode == "before_fence") { Some<() -> Unit>({=> oldLatch.block()}) } else { None<() -> Unit> },
+                insideStateSaveMutationForTest: if (mode == "inside_mutation") { Some<() -> Unit>({=> oldLatch.block()}) } else { None<() -> Unit> }
+            )
+            var oldFuture = None<Future<GcmPluginShutdownResult>>
+            var newFuture = None<Future<GcmPluginShutdownResult>>
+            try {
+                oldFuture = Some(spawn { shutdownGcmPluginRuntime(oldInstance, reason: "old_state_timeout", timeoutMs: 20) })
+                @Expect(gcmShutdownWaitUntil({ => oldLatch.hasEntered() }), true)
+                let oldTimedOut = match (oldFuture) {
+                    case Some(value) => value.get(Duration.second)
+                    case None => throw Exception("old shutdown was not started")
+                }
+                @Expect(oldTimedOut.ok, false)
+                @Expect(oldTimedOut.stateStatus, "state_flush_timeout")
+
+                let claimStarted = MonoTime.now()
+                let newRuntime = RuntimeContainer(config)
+                let newState = MonitorState()
+                newState.addAudit(AuditRecord("new-中文🙂-${mode}", status: "accepted", reason: "新状态"))
+                let newQueue = WebhookQueue(config.webhook.queueDir)
+                let newInstance = GcmPluginRuntimeInstance(
+                    newRuntime,
+                    newState,
+                    None<String>,
+                    None<GcmPluginLeaseHeartbeatRuntime>,
+                    WebhookProcessorLoopRuntime(config, newRuntime, newState, newQueue),
+                    WebhookHttpServerRuntime(config, newQueue)
+                )
+                @Expect((MonoTime.now() - claimStarted).toMilliseconds() < 100, true)
+                newFuture = Some(spawn { shutdownGcmPluginRuntime(newInstance, reason: "new_state_save", timeoutMs: 1000) })
+                oldLatch.release()
+                let newStopped = match (newFuture) {
+                    case Some(value) => value.get(Duration.second * 2)
+                    case None => throw Exception("new shutdown was not started")
+                }
+                @Expect(newStopped.ok, true)
+                @Expect(newStopped.stateStatus, "saved")
+                sleep(Duration.millisecond * 20)
+                let decoded = try { String.fromUtf8(File.readFrom(Path(statePath))) } catch (_: Exception) { "" }
+                @Expect(decoded.contains("new-中文🙂-${mode}"), true)
+                @Expect(decoded.contains("old-中文🙂-${mode}"), false)
+            } finally {
+                oldLatch.release()
+                match (oldFuture) {
+                    case Some(value) => try { let _ = value.get(Duration.second) } catch (_: Exception) { () }
+                    case None => ()
+                }
+                match (newFuture) {
+                    case Some(value) => try { let _ = value.get(Duration.second * 2) } catch (_: Exception) { () }
+                    case None => ()
+                }
+                try { remove(dir, recursive: true) } catch (_: Exception) { () }
+            }
         }
     }
 

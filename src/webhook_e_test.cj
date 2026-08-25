@@ -30,6 +30,72 @@ private class GcmWebhookShutdownLatch {
     public func release(): Unit { this.released.store(true) }
 }
 
+private class GcmWebhookCountingGate {
+    private let lock = Mutex()
+    private var enabled: Bool = false
+    private var entered: Int64 = 0
+    private var released: Bool = false
+
+    public func enable(): Unit { synchronized(this.lock) { this.enabled = true } }
+    public func blockIfEnabled(): Unit {
+        let shouldBlock = synchronized(this.lock) {
+            if (!this.enabled) { false } else {
+                this.entered++
+                true
+            }
+        }
+        while (shouldBlock && synchronized(this.lock) { !this.released }) {
+            try { sleep(Duration.millisecond) } catch (_: Exception) { () }
+        }
+    }
+    public func enteredCount(): Int64 { synchronized(this.lock) { this.entered } }
+    public func release(): Unit { synchronized(this.lock) { this.released = true } }
+}
+
+private class GcmWebhookStopBoundaryControl {
+    private let lock = Mutex()
+    private let condition: Condition
+    private var entered: Bool = false
+    private var released: Bool = false
+    private var workerSettled: Bool = false
+
+    public init() {
+        synchronized(this.lock) { this.condition = this.lock.condition() }
+    }
+    public func blockWorker(): Unit {
+        synchronized(this.lock) {
+            this.entered = true
+            this.condition.notifyAll()
+            let _ = this.condition.waitUntil({=> this.released}, timeout: Duration.second * 2)
+        }
+    }
+    public func waitEntered(): Bool {
+        synchronized(this.lock) {
+            let _ = this.condition.waitUntil({=> this.entered}, timeout: Duration.second)
+            this.entered
+        }
+    }
+    public func releaseAndWaitSettled(): Unit {
+        synchronized(this.lock) {
+            this.released = true
+            this.condition.notifyAll()
+            let _ = this.condition.waitUntil({=> this.workerSettled}, timeout: Duration.second)
+        }
+    }
+    public func markWorkerSettled(): Unit {
+        synchronized(this.lock) {
+            this.workerSettled = true
+            this.condition.notifyAll()
+        }
+    }
+    public func release(): Unit {
+        synchronized(this.lock) {
+            this.released = true
+            this.condition.notifyAll()
+        }
+    }
+}
+
 private func gcmWebhookWaitUntil(predicate: () -> Bool, timeoutMs!: Int64 = 1000): Bool {
     let deadline = MonoTime.now() + Duration.millisecond * max(1, timeoutMs)
     while (!predicate() && MonoTime.now() < deadline) { sleep(Duration.millisecond * 2) }
@@ -47,6 +113,17 @@ private func gcmWebhookTemporaryPort(): Int64 {
     0
 }
 
+private func gcmWebhookCanBindPort(port: Int64): Bool {
+    var bound = false
+    try (socket = TcpServerSocket(bindAt: UInt16(port))) {
+        socket.bind()
+        bound = true
+    } catch (_: Exception) {
+        bound = false
+    }
+    bound
+}
+
 @Test
 public class GitCodeWebhookETest {
     private func tempDir(name: String): Path {
@@ -59,6 +136,45 @@ public class GitCodeWebhookETest {
         let path = dir.join("gcm.json")
         File.writeTo(path, text.toArray())
         path.toString()
+    }
+
+    private func s1B1RequestClassification(port: Int64, i: Int64): String {
+        try {
+            let isHealth = i % 2 == 0
+            let response = if (isHealth) {
+                CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 1000))
+            } else {
+                CurlHttpSender().send(
+                    HttpRequestSpec(
+                        "POST",
+                        "http://127.0.0.1:${port}/webhooks/gitcode/main",
+                        headers: [
+                            ("Content-Type", "application/json"),
+                            ("X-GitCode-Token", "token-secret"),
+                            ("X-GitCode-Event", "Merge Request Hook"),
+                            ("X-GitCode-Delivery", "s1-b1-${i}")
+                        ],
+                        body: mrPayload(),
+                        timeoutMs: 1000
+                    )
+                )
+            }
+            if (response.statusCode == 598 || response.statusCode == 599) {
+                "transport_error"
+            } else if (isHealth && response.statusCode == 200) {
+                "health_ok"
+            } else if (!isHealth && response.statusCode == 202) {
+                "webhook_ok"
+            } else if (!isHealth && response.statusCode == 503) {
+                "webhook_unavailable"
+            } else if (isHealth) {
+                "health_contract_error"
+            } else {
+                "webhook_contract_error"
+            }
+        } catch (_: Exception) {
+            "transport_error"
+        }
     }
 
     private func enabledConfig(queueDir: String): MonitorConfig {
@@ -1202,8 +1318,14 @@ public class GitCodeWebhookETest {
             endpoints: config.webhook.endpoints,
             processor: config.webhook.processor
         )
-        let server = WebhookHttpServerRuntime(config, WebhookQueue(config.webhook.queueDir))
+        let gate = GcmWebhookCountingGate()
+        let server = WebhookHttpServerRuntime(
+            config,
+            WebhookQueue(config.webhook.queueDir),
+            beforeResponseForTest: Some<() -> Unit>({=> gate.blockIfEnabled()})
+        )
         let futures = ArrayList<Future<String>>()
+        var stopFuture = None<Future<WebhookHttpServerStopResult>>
         try {
             @Expect(server.start().ok, true)
             @Expect(gcmWebhookWaitUntil({ =>
@@ -1217,83 +1339,66 @@ public class GitCodeWebhookETest {
             var webhookUnavailable: Int64 = 0
             var webhookContractFailures: Int64 = 0
             var transportErrors: Int64 = 0
-            for (batch in 0..8) {
-                let batchFutures = ArrayList<Future<String>>()
-                for (offset in 0..4) {
-                    let i = batch * 4 + offset
-                    let future = spawn {
-                        try {
-                            let isHealth = i % 2 == 0
-                            let response = if (isHealth) {
-                                CurlHttpSender().send(
-                                    HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 500))
-                            } else {
-                                CurlHttpSender().send(
-                                    HttpRequestSpec(
-                                        "POST",
-                                        "http://127.0.0.1:${port}/webhooks/gitcode/main",
-                                        headers: [
-                                            ("Content-Type", "application/json"),
-                                            ("X-GitCode-Token", "token-secret"),
-                                            ("X-GitCode-Event", "Merge Request Hook"),
-                                            ("X-GitCode-Delivery", "s1-b1-${i}")
-                                        ],
-                                        body: mrPayload(),
-                                        timeoutMs: 500
-                                    )
-                                )
-                            }
-                            if (response.statusCode == 598 || response.statusCode == 599) {
-                                "transport_error"
-                            } else if (isHealth && response.statusCode == 200) {
-                                "health_ok"
-                            } else if (!isHealth && response.statusCode == 202) {
-                                "webhook_ok"
-                            } else if (!isHealth && response.statusCode == 503) {
-                                "webhook_unavailable"
-                            } else if (isHealth) {
-                                "health_contract_error"
-                            } else {
-                                "webhook_contract_error"
-                            }
-                        } catch (_: Exception) {
-                            "transport_error"
-                        }
-                    }
-                    futures.add(future)
-                    batchFutures.add(future)
-                }
-                for (future in batchFutures) {
-                    let classification = try {
-                        future.get(Duration.second)
-                    } catch (_: Exception) {
-                        "transport_error"
-                    }
-                    if (classification == "health_ok") {
-                        healthSucceeded++
-                    } else if (classification == "webhook_ok") {
-                        webhookSucceeded++
-                    } else if (classification == "health_contract_error") {
-                        healthContractFailures++
-                    } else if (classification == "webhook_unavailable") {
-                        webhookUnavailable++
-                    } else if (classification == "webhook_contract_error") {
-                        webhookContractFailures++
-                    } else {
-                        transportErrors++
-                    }
+            for (i in 0..28) {
+                let classification = this.s1B1RequestClassification(port, i)
+                if (classification == "health_ok") {
+                    healthSucceeded++
+                } else if (classification == "webhook_ok") {
+                    webhookSucceeded++
+                } else if (classification == "health_contract_error") {
+                    healthContractFailures++
+                } else if (classification == "webhook_unavailable") {
+                    webhookUnavailable++
+                } else if (classification == "webhook_contract_error") {
+                    webhookContractFailures++
+                } else {
+                    transportErrors++
                 }
             }
-            @Expect(healthSucceeded, 16)
-            @Expect(webhookSucceeded, 16)
+            @Expect(healthSucceeded, 14)
+            @Expect(webhookSucceeded, 14)
             @Expect(healthContractFailures, 0)
             @Expect(webhookUnavailable, 0)
             @Expect(webhookContractFailures, 0)
             @Expect(transportErrors, 0)
-            let first = server.stop(timeoutMs: 500)
+            gate.enable()
+            for (i in 28..32) {
+                futures.add(spawn { this.s1B1RequestClassification(port, i) })
+            }
+            @Expect(gcmWebhookWaitUntil({ => gate.enteredCount() == 4 && server.snapshot().activeRequestCount == 4 }), true)
+            stopFuture = Some(spawn { server.stop(timeoutMs: 1000) })
+            @Expect(gcmWebhookWaitUntil({ => server.snapshot().listenerStatus == "stopped" }), true)
+            @Expect(gcmWebhookWaitUntil({ => gcmWebhookCanBindPort(port) }, timeoutMs: 500), true)
+            gate.release()
+            var gatedTransportClosed: Int64 = 0
+            var gatedUnexpectedStatus: Int64 = 0
+            for (future in futures) {
+                let classification = try { future.get(Duration.second * 2) } catch (_: Exception) { "transport_error" }
+                if (classification == "transport_error") {
+                    gatedTransportClosed++
+                } else {
+                    gatedUnexpectedStatus++
+                }
+            }
+            @Expect(gate.enteredCount(), 4)
+            @Expect(gatedTransportClosed, 4)
+            @Expect(gatedUnexpectedStatus, 0)
+            @Expect(healthSucceeded, 14)
+            @Expect(webhookSucceeded, 14)
+            @Expect(healthContractFailures, 0)
+            @Expect(webhookUnavailable, 0)
+            @Expect(webhookContractFailures, 0)
+            @Expect(transportErrors, 0)
+            let first = match (stopFuture) {
+                case Some(value) => value.get(Duration.second * 2)
+                case None => throw Exception("listener stop was not started")
+            }
             let second = server.stop(timeoutMs: 500)
+            @Expect(first.ok, true)
             @Expect(first.serverClosed, true)
-            @Expect(first.status == "stopped" || first.status == "worker_stop_timeout", true)
+            @Expect(first.workerSettled, true)
+            @Expect(first.portReleased, true)
+            @Expect(first.status, "stopped")
             @Expect(second.serverClosed, true)
             @Expect(second.status, "already_stopped")
             var postCloseNon2xx: Int64 = 0
@@ -1315,14 +1420,20 @@ public class GitCodeWebhookETest {
             @Expect(postCloseNon2xx + postCloseTransportClosed, 8)
             @Expect(postCloseUnexpected2xx, 0)
             @Expect(server.snapshot().activeRequestCount, 0)
+            @Expect(gcmWebhookCanBindPort(port), true)
         } finally {
+            gate.release()
             let _ = server.stop(timeoutMs: 500)
             for (future in futures) {
                 try {
-                    let _ = future.get(Duration.millisecond * 500)
+                    let _ = future.get(Duration.second * 2)
                 } catch (_: Exception) {
                     ()
                 }
+            }
+            match (stopFuture) {
+                case Some(value) => try { let _ = value.get(Duration.second * 2) } catch (_: Exception) { () }
+                case None => ()
             }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
@@ -1396,36 +1507,58 @@ public class GitCodeWebhookETest {
 
     @TestCase
     public func s2B1ProcessorDeadlineMinusOneZeroAndPlusOneRemainBounded(): Unit {
-        for (timeoutMs in [-1, 0, 1]) {
-            let dir = tempDir("gcm-s2-b1-processor-boundary-${timeoutMs}")
+        let deadlineMs: Int64 = 100
+        for (settleAtMs in [deadlineMs - 1, deadlineMs, deadlineMs + 1]) {
+            let dir = tempDir("gcm-s2-b1-processor-boundary-${settleAtMs}")
             let config = enabledConfig(dir.join("queue").toString())
+            config.statePath = dir.join("state-中文🙂.json").toString()
             let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
             let state = MonitorState()
+            var longText = ""
+            for (_ in 0..600) { longText += "边界中文🙂" }
+            state.addAudit(AuditRecord("s2-b1-${settleAtMs}", status: "accepted", reason: longText))
             let queue = WebhookQueue(config.webhook.queueDir)
-            let latch = GcmWebhookShutdownLatch()
+            let control = GcmWebhookStopBoundaryControl()
             let loop = WebhookProcessorLoopRuntime(
                 config,
                 runtime,
                 state,
                 queue,
                 idleSleepMs: 1,
-                beforeTickForTest: Some<() -> Unit>({=> latch.block()})
+                beforeTickForTest: Some<() -> Unit>({=> control.blockWorker()}),
+                beforeStopWaitForTest: Some<() -> Unit>({=>
+                    if (settleAtMs <= deadlineMs) { control.releaseAndWaitSettled() }
+                }),
+                stopElapsedMsForTest: Some<() -> Int64>({=> settleAtMs}),
+                afterWorkerSettledForTest: Some<() -> Unit>({=> control.markWorkerSettled()})
             )
             try {
                 loop.start()
-                @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
+                @Expect(control.waitEntered(), true)
                 let started = MonoTime.now()
-                let timedOut = loop.stop(timeoutMs: timeoutMs)
-                @Expect(timedOut.ok, false)
-                @Expect(timedOut.status, "processor_stop_timeout")
-                @Expect(timedOut.workerSettled, false)
+                let boundary = loop.stop(timeoutMs: deadlineMs)
+                if (settleAtMs <= deadlineMs) {
+                    @Expect(boundary.ok, true)
+                    @Expect(boundary.status, "stopped")
+                    @Expect(boundary.workerSettled, true)
+                } else {
+                    @Expect(boundary.ok, false)
+                    @Expect(boundary.status, "processor_stop_timeout")
+                    @Expect(boundary.workerSettled, false)
+                }
                 @Expect((MonoTime.now() - started).toMilliseconds() < 200, true)
-                latch.release()
+                control.release()
                 let settled = loop.stop(timeoutMs: 500)
                 @Expect(settled.ok, true)
                 @Expect(settled.workerSettled, true)
+                @Expect(runtime.store.save(state), true)
+                let stateBytes = File.readFrom(Path(config.statePath))
+                let decoded = try { String.fromUtf8(stateBytes) } catch (_: Exception) { "" }
+                @Expect(decoded.isEmpty(), false)
+                @Expect(decoded.contains("边界中文🙂"), true)
+                @Expect(decoded.contains(longText), true)
             } finally {
-                latch.release()
+                control.release()
                 let _ = loop.stop(timeoutMs: 500)
                 try {
                     remove(dir, recursive: true)

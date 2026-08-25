@@ -170,6 +170,7 @@ public class WebhookHttpServerRuntime {
     private let bindLock = Mutex()
     private let bindCondition: Condition
     private let beforeCloseForTest: ?() -> Unit
+    private let beforeResponseForTest: ?() -> Unit
     private let stopRequested = AtomicBool(false)
     private var server: Option<Server> = None
     private var serveWorker: Option<Future<Unit>> = None
@@ -193,10 +194,16 @@ public class WebhookHttpServerRuntime {
     private var bindStatus: String = "idle"
     private var bindDiagnostic: String = ""
 
-    public init(config: MonitorConfig, queue: WebhookQueue, beforeCloseForTest!: ?() -> Unit = None<() -> Unit>) {
+    public init(
+        config: MonitorConfig,
+        queue: WebhookQueue,
+        beforeCloseForTest!: ?() -> Unit = None<() -> Unit>,
+        beforeResponseForTest!: ?() -> Unit = None<() -> Unit>
+    ) {
         this.config = config
         this.queue = queue
         this.beforeCloseForTest = beforeCloseForTest
+        this.beforeResponseForTest = beforeResponseForTest
         synchronized(this.bindLock) {
             this.bindCondition = this.bindLock.condition()
         }
@@ -445,6 +452,7 @@ public class WebhookHttpServerRuntime {
         synchronized(this.lock) {
             this.activeRequestCount++
         }
+        this.beforeResponseForTest?()
         let response = handleWebhookHealthzRequest()
         try {
             this.writeWebhookHttpResponse(ctx, response)
@@ -461,6 +469,7 @@ public class WebhookHttpServerRuntime {
         synchronized(this.lock) {
             this.activeRequestCount++
         }
+        this.beforeResponseForTest?()
         try {
             let read = readWebhookRequestBody(ctx, this.config.webhook.maxBodyBytes + 1)
             let response = if (read.ok) {
@@ -646,7 +655,11 @@ public func appendGcmRuntimeDiagnostic(phase: String, detail!: String = ""): Uni
 }
 
 private func gcmRuntimeDiagnosticPath(): String {
-    let leasePath = match (getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")) {
+    let configuredLeasePath = match (gcmPluginMainDebugEnv("METIS_SERVICE_PLUGIN_LEASE_PATH")) {
+        case Some(value) => Some<String>(value)
+        case None => getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")
+    }
+    let leasePath = match (configuredLeasePath) {
         case Some(value) => value.trimAscii()
         case None => ""
     }

@@ -1,6 +1,6 @@
 package gitcodemonitor
 
-import std.collection.ArrayList
+import std.collection.*
 import std.env.{getProcessId, getStdOut, getVariable}
 import std.fs.{File, OpenMode, Path, exists}
 import std.io.StringReader
@@ -731,6 +731,44 @@ private class GcmPluginRuntimeLifecycle {
     }
 }
 
+private class GcmPluginStateSaveFence {
+    private let epochLock = Mutex()
+    private let mutationLock = Mutex()
+    private var currentEpoch: Int64 = 0
+
+    public func claim(): Int64 {
+        synchronized(this.epochLock) {
+            this.currentEpoch++
+            this.currentEpoch
+        }
+    }
+
+    public func saveIfCurrent(epoch: Int64, action: () -> (Bool, String)): (Bool, String) {
+        synchronized(this.mutationLock) {
+            let current = synchronized(this.epochLock) { this.currentEpoch == epoch }
+            if (!current) { return (false, "state_instance_superseded") }
+            action()
+        }
+    }
+}
+
+private let gcmPluginStateSaveFenceRegistryLock = Mutex()
+private let gcmPluginStateSaveFences = HashMap<String, GcmPluginStateSaveFence>()
+
+private func claimGcmPluginStateSaveFence(path: String): (GcmPluginStateSaveFence, Int64) {
+    let normalized = path.trimAscii()
+    let fence = synchronized(gcmPluginStateSaveFenceRegistryLock) {
+        match (gcmPluginStateSaveFences.get(normalized)) {
+            case Some(existing) => existing
+            case None =>
+                let created = GcmPluginStateSaveFence()
+                gcmPluginStateSaveFences[normalized] = created
+                created
+        }
+    }
+    (fence, fence.claim())
+}
+
 class GcmPluginRuntimeInstance {
     public let runtime: RuntimeContainer
     public let state: MonitorState
@@ -740,6 +778,10 @@ class GcmPluginRuntimeInstance {
     public let processorLoop: WebhookProcessorLoopRuntime
     public let listener: WebhookHttpServerRuntime
     private let lifecycle = GcmPluginRuntimeLifecycle()
+    private let stateSaveFence: GcmPluginStateSaveFence
+    private let stateSaveEpoch: Int64
+    private let beforeStateSaveFenceForTest: ?() -> Unit
+    private let insideStateSaveMutationForTest: ?() -> Unit
 
     public init(
         runtime: RuntimeContainer,
@@ -748,7 +790,9 @@ class GcmPluginRuntimeInstance {
         heartbeat: ?GcmPluginLeaseHeartbeatRuntime,
         processorLoop: WebhookProcessorLoopRuntime,
         listener: WebhookHttpServerRuntime,
-        leaseIdentity!: ?GcmPluginLease = None<GcmPluginLease>
+        leaseIdentity!: ?GcmPluginLease = None<GcmPluginLease>,
+        beforeStateSaveFenceForTest!: ?() -> Unit = None<() -> Unit>,
+        insideStateSaveMutationForTest!: ?() -> Unit = None<() -> Unit>
     ) {
         this.runtime = runtime
         this.state = state
@@ -756,6 +800,11 @@ class GcmPluginRuntimeInstance {
         this.heartbeat = heartbeat
         this.processorLoop = processorLoop
         this.listener = listener
+        let stateSaveClaim = claimGcmPluginStateSaveFence(runtime.config.statePath)
+        this.stateSaveFence = stateSaveClaim[0]
+        this.stateSaveEpoch = stateSaveClaim[1]
+        this.beforeStateSaveFenceForTest = beforeStateSaveFenceForTest
+        this.insideStateSaveMutationForTest = insideStateSaveMutationForTest
         this.leaseIdentity = match (leaseIdentity) {
             case Some(value) => Some<GcmPluginLease>(value)
             case None => match (heartbeat) {
@@ -779,6 +828,15 @@ class GcmPluginRuntimeInstance {
 
     public func runLeaseStep(action: () -> (Bool, String), timeoutMs: Int64): (Bool, Bool, String) {
         this.lifecycle.runLeaseStep(action, timeoutMs)
+    }
+
+    public func saveStateForShutdown(): (Bool, String) {
+        this.beforeStateSaveFenceForTest?()
+        this.stateSaveFence.saveIfCurrent(this.stateSaveEpoch, { =>
+            this.insideStateSaveMutationForTest?()
+            let saved = this.runtime.store.save(this.state)
+            (saved, if (saved) { "saved" } else { "state_flush_failed" })
+        })
     }
 }
 
@@ -830,10 +888,7 @@ func shutdownGcmPluginRuntime(
             (false, false, "shutdown_deadline_exhausted")
         } else {
             instance.runStateStep(
-                { =>
-                    let saved = instance.runtime.store.save(instance.state)
-                    (saved, if (saved) { "saved" } else { "state_flush_failed" })
-                },
+                { => instance.saveStateForShutdown() },
                 max(1, stateRemaining / 2)
             )
         }

@@ -71,7 +71,11 @@ private func readGcmPluginLeaseLockToken(path: String): String {
     }
 }
 
-private func acquireGcmPluginLeaseMutation(path: String, timeoutMs!: Int64 = 500): GcmPluginLeaseMutationClaim {
+private func acquireGcmPluginLeaseMutation(
+    path: String,
+    timeoutMs!: Int64 = 500,
+    beforeStaleReclaimForTest!: ?() -> Unit = None<() -> Unit>
+): GcmPluginLeaseMutationClaim {
     if (path.trimAscii().isEmpty()) {
         return GcmPluginLeaseMutationClaim(false, "missing_lease_path", "", "", "", 0)
     }
@@ -103,21 +107,41 @@ private func acquireGcmPluginLeaseMutation(path: String, timeoutMs!: Int64 = 500
         if (observed.ok) {
             let probe = gcmProbeProcessExists(observed.pid)
             if (probe.status == "pid_missing") {
-                let quarantine = lockPath + ".stale-${pid}-${startedAtMs}-${sequence}"
-                var moved = false
-                try {
-                    rename(Path(lockPath), to: Path(quarantine), overwrite: false)
-                    moved = true
-                } catch (_: Exception) {
-                    moved = false
-                }
-                if (moved) {
-                    try { remove(Path(quarantine)) } catch (_: Exception) { () }
-                    let staleOwner = path + ".lock-owner-${observed.pid}-${observed.startedAtMs}-${observed.sequence}"
-                    if (exists(Path(staleOwner)) && readGcmPluginLeaseLockToken(staleOwner) == observedToken) {
-                        try { remove(Path(staleOwner)) } catch (_: Exception) { () }
+                beforeStaleReclaimForTest?()
+                let reclaimPath = lockPath + ".reclaim-${observed.pid}-${observed.startedAtMs}-${observed.sequence}"
+                if (link(ownerPath, reclaimPath) == 0) {
+                    var reclaimed = false
+                    try {
+                        let currentToken = readGcmPluginLeaseLockToken(lockPath)
+                        let confirmedProbe = gcmProbeProcessExists(observed.pid)
+                        if (readGcmPluginLeaseLockToken(reclaimPath) == token && currentToken == observedToken &&
+                            confirmedProbe.status == "pid_missing") {
+                            try {
+                                remove(Path(lockPath))
+                                reclaimed = true
+                            } catch (_: Exception) {
+                                reclaimed = false
+                            }
+                        }
+                    } finally {
+                        if (exists(Path(reclaimPath)) && readGcmPluginLeaseLockToken(reclaimPath) == token) {
+                            try { remove(Path(reclaimPath)) } catch (_: Exception) { () }
+                        }
                     }
-                    continue
+                    if (reclaimed) {
+                        let staleOwner = path + ".lock-owner-${observed.pid}-${observed.startedAtMs}-${observed.sequence}"
+                        if (exists(Path(staleOwner)) && readGcmPluginLeaseLockToken(staleOwner) == observedToken) {
+                            try { remove(Path(staleOwner)) } catch (_: Exception) { () }
+                        }
+                        continue
+                    }
+                } else {
+                    let reclaimToken = readGcmPluginLeaseLockToken(reclaimPath)
+                    let reclaimOwner = parseGcmPluginLeaseLockOwner(reclaimToken)
+                    if (reclaimOwner.ok && gcmProbeProcessExists(reclaimOwner.pid).status == "pid_missing" &&
+                        readGcmPluginLeaseLockToken(reclaimPath) == reclaimToken) {
+                        try { remove(Path(reclaimPath)) } catch (_: Exception) { () }
+                    }
                 }
             }
         }
@@ -293,7 +317,23 @@ public func gcmPluginLeaseFromJson(root: JsonObject): GcmPluginLease {
 }
 
 public func writeGcmPluginLease(path: String, lease: GcmPluginLease): GcmPluginLeaseIoResult {
-    let claim = acquireGcmPluginLeaseMutation(path)
+    writeGcmPluginLeaseWithStaleReclaimHook(path, lease, None<() -> Unit>)
+}
+
+func writeGcmPluginLeaseWithStaleReclaimHookForTest(
+    path: String,
+    lease: GcmPluginLease,
+    beforeStaleReclaim: () -> Unit
+): GcmPluginLeaseIoResult {
+    writeGcmPluginLeaseWithStaleReclaimHook(path, lease, Some<() -> Unit>(beforeStaleReclaim))
+}
+
+private func writeGcmPluginLeaseWithStaleReclaimHook(
+    path: String,
+    lease: GcmPluginLease,
+    beforeStaleReclaim: ?() -> Unit
+): GcmPluginLeaseIoResult {
+    let claim = acquireGcmPluginLeaseMutation(path, beforeStaleReclaimForTest: beforeStaleReclaim)
     if (!claim.ok) {
         let publicStatus = if (claim.status == "lease_lock_owner_write_failed") { "lease_write_failed" } else { claim.status }
         let diagnostic = if (publicStatus == claim.status) { "" } else { claim.status }

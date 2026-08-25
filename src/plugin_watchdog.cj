@@ -240,6 +240,7 @@ public func gcmPluginOrphanDetectedFrame(lease: GcmPluginLease): ServiceFrame {
 }
 
 public func gcmPluginOrphanDetectedPayload(lease: GcmPluginLease): String {
+    let safeOrphanReason = redactServicePayload(lease.orphanReason).text
     "{" +
         "\"ok\":true," +
         "\"status\":\"orphan_detected\"," +
@@ -251,7 +252,7 @@ public func gcmPluginOrphanDetectedPayload(lease: GcmPluginLease): String {
         "\"port\":${lease.port}," +
         "\"startedAtMs\":${lease.startedAtMs}," +
         "\"lastHeartbeatMs\":${lease.lastHeartbeatMs}," +
-        "\"orphanReason\":\"${jsonEscape(lease.orphanReason)}\"" +
+        "\"orphanReason\":\"${jsonEscape(safeOrphanReason)}\"" +
         "}"
 }
 

@@ -3,6 +3,7 @@ package gitcodemonitor
 import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove}
 import std.posix.link
+import std.sync.AtomicBool
 import std.time.*
 import std.unittest.testmacro.*
 
@@ -364,6 +365,53 @@ public class GitCodeMonitorPluginLeaseTest {
         } finally {
             if (exists(Path(lockPath))) { try { remove(Path(lockPath)) } catch (_: Exception) { () } }
             if (!ownerPath.isEmpty() && exists(Path(ownerPath))) { try { remove(Path(ownerPath)) } catch (_: Exception) { () } }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1StaleReclaimTokenFenceCannotRemoveReplacementLock(): Unit {
+        let dir = tempDir("gcm-s2-n1-stale-token-fence")
+        let path = dir.join("lease.json").toString()
+        let lockPath = path + ".lock"
+        let oldPid: Int64 = 99999991
+        let oldStartedAt: Int64 = 1000
+        let oldSequence: Int64 = 7001
+        let oldToken = "${oldPid}:${oldStartedAt}:${oldSequence}"
+        let oldOwnerPath = path + ".lock-owner-${oldPid}-${oldStartedAt}-${oldSequence}"
+        let replacementPid = getProcessId()
+        let replacementStartedAt: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        let replacementSequence: Int64 = 7002
+        let replacementToken = "${replacementPid}:${replacementStartedAt}:${replacementSequence}"
+        let replacementOwnerPath = path + ".lock-owner-${replacementPid}-${replacementStartedAt}-${replacementSequence}"
+        let hookRan = AtomicBool(false)
+        try {
+            let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-token-fence", 901, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+            @Expect(writeGcmPluginLease(path, lease).ok, true)
+            File.writeTo(Path(oldOwnerPath), oldToken.toArray())
+            @Expect(link(oldOwnerPath, lockPath), 0)
+            File.writeTo(Path(replacementOwnerPath), replacementToken.toArray())
+            let blocked = writeGcmPluginLeaseWithStaleReclaimHookForTest(
+                path,
+                lease.withHeartbeat(2000),
+                { =>
+                    if (!hookRan.load()) {
+                        hookRan.store(true)
+                        remove(Path(lockPath))
+                        @Expect(link(replacementOwnerPath, lockPath), 0)
+                    }
+                }
+            )
+            @Expect(hookRan.load(), true)
+            @Expect(blocked.ok, false)
+            @Expect(blocked.status, "lease_lock_timeout")
+            let observedToken = try { String.fromUtf8(File.readFrom(Path(lockPath))).trimAscii() } catch (_: Exception) { "invalid_token_encoding" }
+            @Expect(observedToken, replacementToken)
+            @Expect(readGcmPluginLease(path).lease.lastHeartbeatMs, 1000)
+        } finally {
+            for (candidate in [lockPath, oldOwnerPath, replacementOwnerPath]) {
+                if (exists(Path(candidate))) { try { remove(Path(candidate)) } catch (_: Exception) { () } }
+            }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
     }

@@ -88,6 +88,9 @@ public class WebhookProcessorLoopRuntime {
     private let pluginStdioMode: Bool
     private let beforeTickForTest: ?() -> Unit
     private let beforeExternalEffectForTest: ?() -> Unit
+    private let beforeStopWaitForTest: ?() -> Unit
+    private let stopElapsedMsForTest: ?() -> Int64
+    private let afterWorkerSettledForTest: ?() -> Unit
     private let ckbEventSinkSender: ?HttpSender
     private let lock = Mutex()
     private let settledCondition: Condition
@@ -127,6 +130,9 @@ public class WebhookProcessorLoopRuntime {
         pluginStdioMode!: Bool = false,
         beforeTickForTest!: ?() -> Unit = None<() -> Unit>,
         beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>,
+        beforeStopWaitForTest!: ?() -> Unit = None<() -> Unit>,
+        stopElapsedMsForTest!: ?() -> Int64 = None<() -> Int64>,
+        afterWorkerSettledForTest!: ?() -> Unit = None<() -> Unit>,
         ckbEventSinkSender!: ?HttpSender = None<HttpSender>
     ) {
         this.config = config
@@ -140,6 +146,9 @@ public class WebhookProcessorLoopRuntime {
         this.pluginStdioMode = pluginStdioMode
         this.beforeTickForTest = beforeTickForTest
         this.beforeExternalEffectForTest = beforeExternalEffectForTest
+        this.beforeStopWaitForTest = beforeStopWaitForTest
+        this.stopElapsedMsForTest = stopElapsedMsForTest
+        this.afterWorkerSettledForTest = afterWorkerSettledForTest
         this.ckbEventSinkSender = ckbEventSinkSender
         synchronized(this.lock) {
             this.settledCondition = this.lock.condition()
@@ -189,11 +198,17 @@ public class WebhookProcessorLoopRuntime {
                 (this.worker, this.workerGeneration, false)
             }
         }
+        this.beforeStopWaitForTest?()
+        let elapsedMs = match (this.stopElapsedMsForTest) {
+            case Some(provider) => max(0, provider())
+            case None => max(0, (MonoTime.now() - started).toMilliseconds())
+        }
+        let remainingMs = max(0, boundedTimeout - elapsedMs)
         let settled = synchronized(this.lock) {
-            if (boundedTimeout > 0) {
+            if (remainingMs > 0) {
                 let _ = this.settledCondition.waitUntil(
                     { => (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0 },
-                    timeout: Duration.millisecond * boundedTimeout
+                    timeout: Duration.millisecond * remainingMs
                 )
             }
             (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0
@@ -365,5 +380,6 @@ public class WebhookProcessorLoopRuntime {
                 this.settledCondition.notifyAll()
             }
         }
+        this.afterWorkerSettledForTest?()
     }
 }
