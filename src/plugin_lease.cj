@@ -1,10 +1,30 @@
 package gitcodemonitor
 
-import std.fs.{Directory, File, Path, exists, remove}
-import std.sync.Mutex
+import std.env.getProcessId
+import std.fs.{Directory, File, Path, exists, remove, rename}
+import std.sync.*
 import stdx.encoding.json.{JsonInt, JsonObject, JsonString, JsonValue}
 
 private let gcmPluginLeaseIoLock = Mutex()
+private let gcmPluginLeaseIoCondition: Condition = synchronized(gcmPluginLeaseIoLock) { gcmPluginLeaseIoLock.condition() }
+private var gcmPluginLeaseIoActive: Bool = false
+private var gcmPluginLeaseTempSequence: Int64 = 0
+
+private func beginGcmPluginLeaseIo(): Int64 {
+    synchronized(gcmPluginLeaseIoLock) {
+        let _ = gcmPluginLeaseIoCondition.waitUntil({ => !gcmPluginLeaseIoActive })
+        gcmPluginLeaseIoActive = true
+        gcmPluginLeaseTempSequence++
+        gcmPluginLeaseTempSequence
+    }
+}
+
+private func finishGcmPluginLeaseIo(): Unit {
+    synchronized(gcmPluginLeaseIoLock) {
+        gcmPluginLeaseIoActive = false
+        gcmPluginLeaseIoCondition.notifyAll()
+    }
+}
 
 public class GcmPluginLease {
     public let pluginId: String
@@ -156,12 +176,15 @@ public func gcmPluginLeaseFromJson(root: JsonObject): GcmPluginLease {
 }
 
 public func writeGcmPluginLease(path: String, lease: GcmPluginLease): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
-        writeGcmPluginLeaseUnlocked(path, lease)
+    let sequence = beginGcmPluginLeaseIo()
+    try {
+        writeGcmPluginLeaseUnlocked(path, lease, sequence: sequence)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 
-private func writeGcmPluginLeaseUnlocked(path: String, lease: GcmPluginLease): GcmPluginLeaseIoResult {
+private func writeGcmPluginLeaseUnlocked(path: String, lease: GcmPluginLease, sequence!: Int64 = 0): GcmPluginLeaseIoResult {
     if (path.trimAscii().isEmpty()) {
         return GcmPluginLeaseIoResult(false, "missing_lease_path")
     }
@@ -169,16 +192,53 @@ private func writeGcmPluginLeaseUnlocked(path: String, lease: GcmPluginLease): G
     try {
         let parent = leasePath.parent
         if (!exists(parent)) { Directory.create(parent, recursive: true) }
-        File.writeTo(leasePath, gcmPluginLeaseToJson(lease).toJsonString().toArray())
+        let suffix = if (sequence > 0) { sequence } else { getProcessId() }
+        let temporary = Path(path + ".tmp-${getProcessId()}-${suffix}")
+        try {
+            File.writeTo(temporary, gcmPluginLeaseToJson(lease).toJsonString().toArray())
+            rename(temporary, to: leasePath, overwrite: true)
+        } finally {
+            if (exists(temporary)) { try { remove(temporary) } catch (_: Exception) { () } }
+        }
         GcmPluginLeaseIoResult(true, "ok", lease: lease)
     } catch (e: Exception) {
         GcmPluginLeaseIoResult(false, "lease_write_failed", lease: lease, diagnostic: redactServicePayload(e.message).rawHash)
     }
 }
 
+private func writeGcmPluginLeaseIfIdentityMatchesUnlocked(
+    path: String,
+    expected: GcmPluginLease,
+    replacement: GcmPluginLease,
+    sequence: Int64
+): GcmPluginLeaseIoResult {
+    if (path.trimAscii().isEmpty()) { return GcmPluginLeaseIoResult(false, "missing_lease_path") }
+    let leasePath = Path(path)
+    let temporary = Path(path + ".tmp-${getProcessId()}-${sequence}")
+    try {
+        let parent = leasePath.parent
+        if (!exists(parent)) { Directory.create(parent, recursive: true) }
+        File.writeTo(temporary, gcmPluginLeaseToJson(replacement).toJsonString().toArray())
+        let current = readGcmPluginLeaseUnlocked(path)
+        if (!current.ok) { return current }
+        if (!gcmPluginLeaseIdentityMatches(current.lease, expected)) {
+            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: current.lease)
+        }
+        rename(temporary, to: leasePath, overwrite: true)
+        GcmPluginLeaseIoResult(true, "ok", lease: replacement)
+    } catch (e: Exception) {
+        GcmPluginLeaseIoResult(false, "lease_write_failed", lease: replacement, diagnostic: redactServicePayload(e.message).rawHash)
+    } finally {
+        if (exists(temporary)) { try { remove(temporary) } catch (_: Exception) { () } }
+    }
+}
+
 public func readGcmPluginLease(path: String): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
+    let _ = beginGcmPluginLeaseIo()
+    try {
         readGcmPluginLeaseUnlocked(path)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 
@@ -199,8 +259,11 @@ private func readGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult {
 }
 
 public func removeGcmPluginLease(path: String): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
+    let _ = beginGcmPluginLeaseIo()
+    try {
         removeGcmPluginLeaseUnlocked(path)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 
@@ -218,10 +281,13 @@ private func removeGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult 
 }
 
 public func markGcmPluginLeaseStopped(path: String, nowMs!: Int64): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
+    let sequence = beginGcmPluginLeaseIo()
+    try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
-        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""))
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""), sequence: sequence)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 
@@ -231,14 +297,19 @@ public func markGcmPluginLeaseStoppedIfIdentityMatches(
     nowMs!: Int64,
     afterReadForTest!: ?() -> Unit = None<() -> Unit>
 ): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
+    let sequence = beginGcmPluginLeaseIo()
+    try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
         afterReadForTest?()
-        if (!gcmPluginLeaseIdentityMatches(loaded.lease, expected)) {
-            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: loaded.lease)
+        let current = readGcmPluginLeaseUnlocked(path)
+        if (!current.ok) { return current }
+        if (!gcmPluginLeaseIdentityMatches(current.lease, expected)) {
+            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: current.lease)
         }
-        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""))
+        writeGcmPluginLeaseIfIdentityMatchesUnlocked(path, expected, current.lease.withState("stopped", nowMs, orphanReason: ""), sequence)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 
@@ -248,14 +319,19 @@ public func writeGcmPluginLeaseHeartbeatIfIdentityMatches(
     nowMs: Int64,
     afterReadForTest!: ?() -> Unit = None<() -> Unit>
 ): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
+    let sequence = beginGcmPluginLeaseIo()
+    try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
         afterReadForTest?()
-        if (!gcmPluginLeaseIdentityMatches(loaded.lease, expected)) {
-            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: loaded.lease)
+        let current = readGcmPluginLeaseUnlocked(path)
+        if (!current.ok) { return current }
+        if (!gcmPluginLeaseIdentityMatches(current.lease, expected)) {
+            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: current.lease)
         }
-        writeGcmPluginLeaseUnlocked(path, loaded.lease.withHeartbeat(nowMs))
+        writeGcmPluginLeaseIfIdentityMatchesUnlocked(path, expected, current.lease.withHeartbeat(nowMs), sequence)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 
@@ -267,10 +343,13 @@ public func gcmPluginLeaseIdentityMatches(actual: GcmPluginLease, expected: GcmP
 }
 
 public func markGcmPluginLeaseOrphan(path: String, reason: String, nowMs!: Int64): GcmPluginLeaseIoResult {
-    synchronized(gcmPluginLeaseIoLock) {
+    let sequence = beginGcmPluginLeaseIo()
+    try {
         let loaded = readGcmPluginLeaseUnlocked(path)
         if (!loaded.ok) { return loaded }
-        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("orphan_detected", nowMs, orphanReason: reason))
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("orphan_detected", nowMs, orphanReason: reason), sequence: sequence)
+    } finally {
+        finishGcmPluginLeaseIo()
     }
 }
 

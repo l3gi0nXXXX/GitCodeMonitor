@@ -321,6 +321,7 @@ public class GitCodeMonitorPluginLeaseTest {
         let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-helper", 101, 202, "127.0.0.1", 19087, 1000, 3000, "orphan_detected", "parent_lost")
         @Expect(writeGcmPluginLease(path, lease).ok, true)
         let config = defaultConfig()
+        config.statePath = dir.join("state.json").toString()
         let port = 19100 + (DateTime.now().toUnixTimeStamp().toNanoseconds() % 1000)
         config.webhook = WebhookReceiverConfig(
             enabled: true,
@@ -330,7 +331,9 @@ public class GitCodeMonitorPluginLeaseTest {
             endpoints: [WebhookEndpointConfig("main", "/webhooks/gitcode/main", token: "receiver-token")]
         )
         let queue = WebhookQueue(config.webhook.queueDir)
-        let processor = WebhookProcessorLoopRuntime(config, RuntimeContainer(config), MonitorState(), queue)
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let processor = WebhookProcessorLoopRuntime(config, runtime, state, queue)
         processor.start()
         let listener = WebhookHttpServerRuntime(config, queue)
         @Expect(listener.start().ok, true)
@@ -338,7 +341,7 @@ public class GitCodeMonitorPluginLeaseTest {
         let sink = GcmMemoryLineSink()
         let writer = GcmPluginStdioWriter(sink)
 
-        let handled = gcmPluginHandleOrphanForTest(path, writer, listener, processor)
+        let handled = gcmPluginHandleOrphanForTest(path, writer, listener, processor, runtime, state)
 
         @Expect(handled.orphanHandled, true)
         @Expect(handled.frameEmitted, true)

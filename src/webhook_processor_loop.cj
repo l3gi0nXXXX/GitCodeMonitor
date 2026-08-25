@@ -90,10 +90,14 @@ public class WebhookProcessorLoopRuntime {
     private let beforeExternalEffectForTest: ?() -> Unit
     private let lock = Mutex()
     private let settledCondition: Condition
+    private let effectCondition: Condition
     private let stopRequested = AtomicBool(false)
     private var worker: Option<Future<Unit>> = None
     private var workerGeneration: Int64 = 0
     private var workerSettled: Bool = true
+    private var effectEpoch: Int64 = 0
+    private var acceptingEffects: Bool = false
+    private var inFlightEffects: Int64 = 0
     private var processorStatus: String = "not_started"
     private var lastBatchAtMs: Int64 = 0
     private var lastBatchClaimed: Int64 = 0
@@ -136,6 +140,7 @@ public class WebhookProcessorLoopRuntime {
         this.beforeExternalEffectForTest = beforeExternalEffectForTest
         synchronized(this.lock) {
             this.settledCondition = this.lock.condition()
+            this.effectCondition = this.lock.condition()
         }
     }
 
@@ -151,6 +156,8 @@ public class WebhookProcessorLoopRuntime {
             this.workerGeneration++
             let generation = this.workerGeneration
             this.workerSettled = false
+            this.effectEpoch++
+            this.acceptingEffects = true
             this.worker = spawn {
                 try {
                     this.runLoop(eventWriter, generation)
@@ -166,6 +173,8 @@ public class WebhookProcessorLoopRuntime {
         let boundedTimeout = max(0, timeoutMs)
         this.stopRequested.store(true)
         let current = synchronized(this.lock) {
+            this.acceptingEffects = false
+            this.effectEpoch++
             if (this.worker.isNone() || this.workerSettled) {
                 this.worker = None<Future<Unit>>
                 if (this.processorStatus == "running" || this.processorStatus == "stopping" || this.processorStatus == "cleanup_pending") {
@@ -177,19 +186,12 @@ public class WebhookProcessorLoopRuntime {
                 (this.worker, this.workerGeneration, false)
             }
         }
-        current[0]?.cancel()
-        let settled = if (current[2]) {
-            true
-        } else if (boundedTimeout <= 0) {
-            false
-        } else {
-            synchronized(this.lock) {
-                let _ = this.settledCondition.waitUntil(
-                    { => this.workerGeneration != current[1] || this.workerSettled },
-                    timeout: Duration.millisecond * boundedTimeout
-                )
-                this.workerGeneration != current[1] || this.workerSettled
-            }
+        let settled = synchronized(this.lock) {
+            let _ = this.settledCondition.waitUntil(
+                { => (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0 },
+                timeout: Duration.millisecond * boundedTimeout
+            )
+            (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0
         }
         synchronized(this.lock) {
             if (settled && this.workerGeneration == current[1]) {
@@ -210,7 +212,9 @@ public class WebhookProcessorLoopRuntime {
     public func tick(
         nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds(),
         eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>,
-        effectAllowed!: ?() -> Bool = None<() -> Bool>
+        effectAcquire!: ?() -> Int64 = None<() -> Int64>,
+        effectValid!: ?(Int64) -> Bool = None<(Int64) -> Bool>,
+        effectRelease!: ?(Int64) -> Unit = None<(Int64) -> Unit>
     ): WebhookProcessorLoopTickResult {
         let result = try {
             processWebhookBatch(
@@ -222,7 +226,9 @@ public class WebhookProcessorLoopRuntime {
                 maxItems: this.config.webhook.processor.maxBatchSize,
                 eventWriter: eventWriter,
                 pluginStdioMode: this.pluginStdioMode,
-                effectAllowed: effectAllowed,
+                effectAcquire: effectAcquire,
+                effectValid: effectValid,
+                effectRelease: effectRelease,
                 beforeExternalEffectForTest: this.beforeExternalEffectForTest
             )
         } catch (e: Exception) {
@@ -246,7 +252,13 @@ public class WebhookProcessorLoopRuntime {
             sleepMs = this.idleSleepMs
         }
         synchronized(this.lock) {
-            this.processorStatus = if (result.ok) { "running" } else { "degraded" }
+            this.processorStatus = if (this.stopRequested.load()) {
+                if (this.processorStatus == "cleanup_pending") { "cleanup_pending" } else { "stopping" }
+            } else if (result.ok) {
+                "running"
+            } else {
+                "degraded"
+            }
             this.lastBatchAtMs = nowMs
             this.lastBatchClaimed = result.claimed
             this.lastBatchProcessed = result.processed
@@ -297,7 +309,9 @@ public class WebhookProcessorLoopRuntime {
             let ticked = try {
                 this.tick(
                     eventWriter: eventWriter,
-                    effectAllowed: Some<() -> Bool>({ => this.workerEffectAllowed(generation) })
+                    effectAcquire: Some<() -> Int64>({ => this.acquireWorkerEffect(generation) }),
+                    effectValid: Some<(Int64) -> Bool>({ epoch => this.workerEffectValid(generation, epoch) }),
+                    effectRelease: Some<(Int64) -> Unit>({ epoch => this.releaseWorkerEffect(epoch) })
                 )
             } catch (e: Exception) {
                 WebhookProcessorLoopTickResult(this.recordProcessorLoopException(e), this.failureSleepMs)
@@ -308,10 +322,30 @@ public class WebhookProcessorLoopRuntime {
         }
     }
 
-    private func workerEffectAllowed(generation: Int64): Bool {
-        if (this.stopRequested.load()) { return false }
+    private func acquireWorkerEffect(generation: Int64): Int64 {
         synchronized(this.lock) {
-            this.workerGeneration == generation && !this.workerSettled && this.processorStatus == "running"
+            if (this.stopRequested.load() || !this.acceptingEffects || this.workerGeneration != generation || this.workerSettled || this.processorStatus != "running") {
+                return 0
+            }
+            this.inFlightEffects++
+            this.effectEpoch
+        }
+    }
+
+    private func workerEffectValid(generation: Int64, epoch: Int64): Bool {
+        synchronized(this.lock) {
+            !this.stopRequested.load() && this.acceptingEffects && this.workerGeneration == generation &&
+                !this.workerSettled && this.processorStatus == "running" && this.effectEpoch == epoch
+        }
+    }
+
+    private func releaseWorkerEffect(epoch: Int64): Unit {
+        synchronized(this.lock) {
+            if (this.inFlightEffects > 0) { this.inFlightEffects-- }
+            if (this.inFlightEffects == 0) {
+                this.effectCondition.notifyAll()
+                this.settledCondition.notifyAll()
+            }
         }
     }
 

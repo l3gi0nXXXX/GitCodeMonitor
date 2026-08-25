@@ -1265,17 +1265,47 @@ public class GitCodeWebhookETest {
             idleSleepMs: 1,
             beforeExternalEffectForTest: Some<() -> Unit>({ => latch.block() })
         )
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let lifecycle = GcmPluginRuntimeLifecycle()
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s2-b1", 811, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease)
         try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
             loop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
             @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
-            let timedOut = loop.stop(timeoutMs: 20)
+            let timedOut = shutdownGcmPluginRuntime(
+                runtime,
+                state,
+                Some<String>(leasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+                loop,
+                listener,
+                lifecycle,
+                reason: "blocked_dispatch",
+                timeoutMs: 20
+            )
             @Expect(timedOut.ok, false)
-            @Expect(timedOut.status, "processor_stop_timeout")
-            @Expect(timedOut.workerSettled, false)
+            @Expect(timedOut.status, "cleanup_pending")
+            @Expect(timedOut.processorStatus, "processor_stop_timeout")
+            @Expect(timedOut.stateStatus, "cleanup_pending")
+            @Expect(timedOut.leaseStatus, "cleanup_pending")
+            @Expect(readGcmPluginLease(leasePath).lease.state, "running")
             latch.release()
-            let settled = loop.stop(timeoutMs: 500)
+            let settled = shutdownGcmPluginRuntime(
+                runtime,
+                state,
+                Some<String>(leasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+                loop,
+                listener,
+                lifecycle,
+                reason: "blocked_dispatch_retry",
+                timeoutMs: 1000
+            )
             @Expect(settled.ok, true)
             @Expect(settled.status, "stopped")
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
             @Expect(sink.lines.size, 0)
             let stateBytes = File.readFrom(Path(config.statePath))
             @Expect(stateBytes.size > 0, true)
@@ -1283,7 +1313,9 @@ public class GitCodeWebhookETest {
             @Expect(decodedState.isEmpty(), false)
         } finally {
             latch.release()
+            let _ = heartbeat.stop(timeoutMs: 500)
             let _ = loop.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
     }
@@ -1312,6 +1344,9 @@ public class GitCodeWebhookETest {
         let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, oldLease, intervalMs: 5)
         let listener = WebhookHttpServerRuntime(config, queue)
         let loop = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        var restartedHeartbeat = None<GcmPluginLeaseHeartbeatRuntime>
+        var restartedLoop = None<WebhookProcessorLoopRuntime>
+        var restartedListener = None<WebhookHttpServerRuntime>
         try {
             @Expect(writeGcmPluginLease(leasePath, oldLease).ok, true)
             heartbeat.start()
@@ -1322,6 +1357,7 @@ public class GitCodeWebhookETest {
                 Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
                 loop,
                 listener,
+                GcmPluginRuntimeLifecycle(),
                 reason: "s2_p1_restart",
                 timeoutMs: 2000
             )
@@ -1330,16 +1366,61 @@ public class GitCodeWebhookETest {
             let replacement = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s2-p1-new", 702, 202, "127.0.0.1", 0, 3000, 3000, "running", "")
             @Expect(writeGcmPluginLease(leasePath, replacement).ok, true)
             @Expect(heartbeat.tickOnce(4000).status, "heartbeat_stopping")
-            let reloaded = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender())).store.load()
-            @Expect(reloaded.hasSeen("gitcode:cangjie/compiler:pr:71"), true)
-            let finalLease = readGcmPluginLease(leasePath).lease
-            @Expect(finalLease.sessionId, "session-s2-p1-new")
-            @Expect(finalLease.pid, 702)
-            @Expect(finalLease.state, "running")
+            @Expect(queue.enqueue(
+                GitCodeWebhookDelivery("s2-p1-restarted", "main", "Merge Request Hook", 4000, "payload-s2-p1-restarted", "", "pending", 0, "", 0, "ip-hash"),
+                mrPayload().replace("\"iid\":71", "\"iid\":72").replace("pulls/71", "pulls/72").toArray()
+            ).ok, true)
+            let restartedRuntime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+            let restartedState = restartedRuntime.store.load()
+            @Expect(restartedState.hasSeen("gitcode:cangjie/compiler:pr:71"), true)
+            let restartedSink = GcmMemoryLineSink()
+            let newHeartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, replacement, intervalMs: 5)
+            let newLoop = WebhookProcessorLoopRuntime(config, restartedRuntime, restartedState, queue, idleSleepMs: 1)
+            let newListener = WebhookHttpServerRuntime(config, queue)
+            restartedHeartbeat = Some<GcmPluginLeaseHeartbeatRuntime>(newHeartbeat)
+            restartedLoop = Some<WebhookProcessorLoopRuntime>(newLoop)
+            restartedListener = Some<WebhookHttpServerRuntime>(newListener)
+            newHeartbeat.start()
+            newLoop.start(eventWriter: Some<GcmPluginStdioWriter>(GcmPluginStdioWriter(restartedSink)))
+            @Expect(gcmWebhookWaitUntil({ => restartedState.hasSeen("gitcode:cangjie/compiler:pr:72") }), true)
+            @Expect(restartedSink.lines.size, 1)
+            @Expect(decodeServiceFrame(restartedSink.lines[0]).frame.capabilityId, "gitcode.event.accepted")
+            let runningLease = readGcmPluginLease(leasePath).lease
+            @Expect(runningLease.sessionId, "session-s2-p1-new")
+            @Expect(runningLease.pid, 702)
+            @Expect(runningLease.state, "running")
+            let restartedStopped = shutdownGcmPluginRuntime(
+                restartedRuntime,
+                restartedState,
+                Some<String>(leasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(newHeartbeat),
+                newLoop,
+                newListener,
+                GcmPluginRuntimeLifecycle(),
+                reason: "s2_p1_restarted_stop",
+                timeoutMs: 2000
+            )
+            @Expect(restartedStopped.ok, true)
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
         } finally {
             let _ = heartbeat.stop(timeoutMs: 500)
             let _ = loop.stop(timeoutMs: 500)
             let _ = listener.stop(timeoutMs: 500)
+            match (restartedHeartbeat) {
+                case Some(value) =>
+                    let _ = value.stop(timeoutMs: 500)
+                case None => ()
+            }
+            match (restartedLoop) {
+                case Some(value) =>
+                    let _ = value.stop(timeoutMs: 500)
+                case None => ()
+            }
+            match (restartedListener) {
+                case Some(value) =>
+                    let _ = value.stop(timeoutMs: 500)
+                case None => ()
+            }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
     }

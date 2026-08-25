@@ -46,6 +46,7 @@ public class GcmPluginLeaseHeartbeatRuntime {
     private let stopRequested = AtomicBool(false)
     private let lock = Mutex()
     private let settledCondition: Condition
+    private let wakeCondition: Condition
     private var worker: Option<Future<Unit>> = None
     private var workerGeneration: Int64 = 0
     private var workerSettled: Bool = true
@@ -65,6 +66,7 @@ public class GcmPluginLeaseHeartbeatRuntime {
         this.beforeWriteForTest = beforeWriteForTest
         synchronized(this.lock) {
             this.settledCondition = this.lock.condition()
+            this.wakeCondition = this.lock.condition()
         }
     }
 
@@ -94,8 +96,9 @@ public class GcmPluginLeaseHeartbeatRuntime {
     public func stop(timeoutMs!: Int64 = 2000): GcmPluginLeaseHeartbeatStopResult {
         let started = MonoTime.now()
         let boundedTimeout = max(0, timeoutMs)
-        this.stopRequested.store(true)
         let current = synchronized(this.lock) {
+            this.stopRequested.store(true)
+            this.wakeCondition.notifyAll()
             if (this.worker.isNone() || this.workerSettled) {
                 this.worker = None<Future<Unit>>
                 if (this.status != "not_started") { this.status = "stopped" }
@@ -105,7 +108,6 @@ public class GcmPluginLeaseHeartbeatRuntime {
                 (this.worker, this.workerGeneration, false)
             }
         }
-        current[0]?.cancel()
         let settled = if (current[2]) {
             true
         } else if (boundedTimeout <= 0) {
@@ -167,7 +169,14 @@ public class GcmPluginLeaseHeartbeatRuntime {
     private func runLoop(generation: Int64): Unit {
         while (!this.stopRequested.load() && !Thread.currentThread.hasPendingCancellation) {
             let _ = this.tickOnce(DateTime.now().toUnixTimeStamp().toMilliseconds())
-            sleep(Duration.millisecond * this.intervalMs)
+            let shouldStop = synchronized(this.lock) {
+                let _ = this.wakeCondition.waitUntil(
+                    { => this.stopRequested.load() || this.workerGeneration != generation },
+                    timeout: Duration.millisecond * this.intervalMs
+                )
+                this.stopRequested.load() || this.workerGeneration != generation
+            }
+            if (shouldStop) { break }
         }
     }
 
@@ -177,6 +186,7 @@ public class GcmPluginLeaseHeartbeatRuntime {
                 this.workerSettled = true
                 if (this.status == "running" || this.status == "stopping") { this.status = "stopped" }
                 this.settledCondition.notifyAll()
+                this.wakeCondition.notifyAll()
             }
         }
     }
