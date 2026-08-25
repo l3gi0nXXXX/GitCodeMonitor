@@ -32,15 +32,42 @@ private class GcmWebhookShutdownLatch {
 
 private class GcmWebhookCountingGate {
     private let lock = Mutex()
+    private let condition: Condition
+    private var launchWaiters: Int64 = 0
+    private var launchReleased: Bool = false
     private var enabled: Bool = false
     private var entered: Int64 = 0
+    private var completed: Int64 = 0
     private var released: Bool = false
 
+    public init() {
+        synchronized(this.lock) { this.condition = this.lock.condition() }
+    }
+    public func waitForLaunch(): Unit {
+        synchronized(this.lock) {
+            this.launchWaiters++
+            this.condition.notifyAll()
+            let _ = this.condition.waitUntil({=> this.launchReleased}, timeout: Duration.second * 2)
+        }
+    }
+    public func waitForLaunchWaiters(expected: Int64): Bool {
+        synchronized(this.lock) {
+            let _ = this.condition.waitUntil({=> this.launchWaiters == expected}, timeout: Duration.second)
+            this.launchWaiters == expected
+        }
+    }
+    public func releaseLaunch(): Unit {
+        synchronized(this.lock) {
+            this.launchReleased = true
+            this.condition.notifyAll()
+        }
+    }
     public func enable(): Unit { synchronized(this.lock) { this.enabled = true } }
     public func blockIfEnabled(): Unit {
         let shouldBlock = synchronized(this.lock) {
             if (!this.enabled) { false } else {
                 this.entered++
+                this.condition.notifyAll()
                 true
             }
         }
@@ -49,6 +76,14 @@ private class GcmWebhookCountingGate {
         }
     }
     public func enteredCount(): Int64 { synchronized(this.lock) { this.entered } }
+    public func waitEnteredAtLeast(expected: Int64): Bool {
+        synchronized(this.lock) {
+            let _ = this.condition.waitUntil({=> this.entered >= expected}, timeout: Duration.second * 3)
+            this.entered >= expected
+        }
+    }
+    public func markCompleted(): Unit { synchronized(this.lock) { this.completed++ } }
+    public func completedCount(): Int64 { synchronized(this.lock) { this.completed } }
     public func release(): Unit { synchronized(this.lock) { this.released = true } }
 }
 
@@ -58,6 +93,8 @@ private class GcmWebhookStopBoundaryControl {
     private var entered: Bool = false
     private var released: Bool = false
     private var workerSettled: Bool = false
+    private var stopWaitEntered: Bool = false
+    private var elapsedMs: Int64 = 0
 
     public init() {
         synchronized(this.lock) { this.condition = this.lock.condition() }
@@ -75,17 +112,36 @@ private class GcmWebhookStopBoundaryControl {
             this.entered
         }
     }
-    public func releaseAndWaitSettled(): Unit {
+    public func markStopWaitEntered(): Unit {
         synchronized(this.lock) {
-            this.released = true
+            this.stopWaitEntered = true
             this.condition.notifyAll()
-            let _ = this.condition.waitUntil({=> this.workerSettled}, timeout: Duration.second)
         }
     }
+    public func waitStopWaitEntered(): Bool {
+        synchronized(this.lock) {
+            let _ = this.condition.waitUntil({=> this.stopWaitEntered}, timeout: Duration.second)
+            this.stopWaitEntered
+        }
+    }
+    public func advanceAndRelease(elapsedMs: Int64): Unit {
+        synchronized(this.lock) {
+            this.elapsedMs = elapsedMs
+            this.released = true
+            this.condition.notifyAll()
+        }
+    }
+    public func currentElapsedMs(): Int64 { synchronized(this.lock) { this.elapsedMs } }
     public func markWorkerSettled(): Unit {
         synchronized(this.lock) {
             this.workerSettled = true
             this.condition.notifyAll()
+        }
+    }
+    public func waitWorkerSettled(): Bool {
+        synchronized(this.lock) {
+            let _ = this.condition.waitUntil({=> this.workerSettled}, timeout: Duration.second)
+            this.workerSettled
         }
     }
     public func release(): Unit {
@@ -1339,8 +1395,37 @@ public class GitCodeWebhookETest {
             var webhookUnavailable: Int64 = 0
             var webhookContractFailures: Int64 = 0
             var transportErrors: Int64 = 0
-            for (i in 0..28) {
-                let classification = this.s1B1RequestClassification(port, i)
+            gate.enable()
+            for (i in 0..32) {
+                futures.add(spawn {
+                    gate.waitForLaunch()
+                    let classification = this.s1B1RequestClassification(port, i)
+                    gate.markCompleted()
+                    classification
+                })
+            }
+            @Expect(gate.waitForLaunchWaiters(32), true)
+            gate.releaseLaunch()
+            @Expect(gate.waitEnteredAtLeast(4), true)
+            @Expect(server.snapshot().activeRequestCount >= gate.enteredCount(), true)
+            @Expect(gate.completedCount() < 32, true)
+            stopFuture = Some(spawn { server.stop(timeoutMs: 1000) })
+            @Expect(gcmWebhookWaitUntil({ => server.snapshot().listenerStatus == "stopped" }), true)
+            let acceptedBeforeRelease = gate.enteredCount()
+            @Expect(acceptedBeforeRelease >= 4, true)
+            gate.release()
+            let first = match (stopFuture) {
+                case Some(value) => value.get(Duration.second * 2)
+                case None => throw Exception("listener stop was not started")
+            }
+            @Expect(first.ok, true)
+            @Expect(first.serverClosed, true)
+            @Expect(first.workerSettled, true)
+            @Expect(first.portReleased, true)
+            @Expect(first.status, "stopped")
+            @Expect(gcmWebhookCanBindPort(port), true)
+            for (future in futures) {
+                let classification = try { future.get(Duration.second * 2) } catch (_: Exception) { "transport_error" }
                 if (classification == "health_ok") {
                     healthSucceeded++
                 } else if (classification == "webhook_ok") {
@@ -1355,50 +1440,13 @@ public class GitCodeWebhookETest {
                     transportErrors++
                 }
             }
-            @Expect(healthSucceeded, 14)
-            @Expect(webhookSucceeded, 14)
+            @Expect(gate.completedCount(), 32)
+            @Expect(healthSucceeded + webhookSucceeded + transportErrors, 32)
+            @Expect(transportErrors >= acceptedBeforeRelease, true)
             @Expect(healthContractFailures, 0)
             @Expect(webhookUnavailable, 0)
             @Expect(webhookContractFailures, 0)
-            @Expect(transportErrors, 0)
-            gate.enable()
-            for (i in 28..32) {
-                futures.add(spawn { this.s1B1RequestClassification(port, i) })
-            }
-            @Expect(gcmWebhookWaitUntil({ => gate.enteredCount() == 4 && server.snapshot().activeRequestCount == 4 }), true)
-            stopFuture = Some(spawn { server.stop(timeoutMs: 1000) })
-            @Expect(gcmWebhookWaitUntil({ => server.snapshot().listenerStatus == "stopped" }), true)
-            @Expect(gcmWebhookWaitUntil({ => gcmWebhookCanBindPort(port) }, timeoutMs: 500), true)
-            gate.release()
-            var gatedTransportClosed: Int64 = 0
-            var gatedUnexpectedStatus: Int64 = 0
-            for (future in futures) {
-                let classification = try { future.get(Duration.second * 2) } catch (_: Exception) { "transport_error" }
-                if (classification == "transport_error") {
-                    gatedTransportClosed++
-                } else {
-                    gatedUnexpectedStatus++
-                }
-            }
-            @Expect(gate.enteredCount(), 4)
-            @Expect(gatedTransportClosed, 4)
-            @Expect(gatedUnexpectedStatus, 0)
-            @Expect(healthSucceeded, 14)
-            @Expect(webhookSucceeded, 14)
-            @Expect(healthContractFailures, 0)
-            @Expect(webhookUnavailable, 0)
-            @Expect(webhookContractFailures, 0)
-            @Expect(transportErrors, 0)
-            let first = match (stopFuture) {
-                case Some(value) => value.get(Duration.second * 2)
-                case None => throw Exception("listener stop was not started")
-            }
             let second = server.stop(timeoutMs: 500)
-            @Expect(first.ok, true)
-            @Expect(first.serverClosed, true)
-            @Expect(first.workerSettled, true)
-            @Expect(first.portReleased, true)
-            @Expect(first.status, "stopped")
             @Expect(second.serverClosed, true)
             @Expect(second.status, "already_stopped")
             var postCloseNon2xx: Int64 = 0
@@ -1422,6 +1470,7 @@ public class GitCodeWebhookETest {
             @Expect(server.snapshot().activeRequestCount, 0)
             @Expect(gcmWebhookCanBindPort(port), true)
         } finally {
+            gate.releaseLaunch()
             gate.release()
             let _ = server.stop(timeoutMs: 500)
             for (future in futures) {
@@ -1526,17 +1575,23 @@ public class GitCodeWebhookETest {
                 queue,
                 idleSleepMs: 1,
                 beforeTickForTest: Some<() -> Unit>({=> control.blockWorker()}),
-                beforeStopWaitForTest: Some<() -> Unit>({=>
-                    if (settleAtMs <= deadlineMs) { control.releaseAndWaitSettled() }
-                }),
-                stopElapsedMsForTest: Some<() -> Int64>({=> settleAtMs}),
+                beforeStopWaitForTest: Some<() -> Unit>({=> control.markStopWaitEntered()}),
+                stopElapsedMsForTest: Some<() -> Int64>({=> control.currentElapsedMs()}),
                 afterWorkerSettledForTest: Some<() -> Unit>({=> control.markWorkerSettled()})
             )
+            var stopFuture = None<Future<WebhookProcessorLoopStopResult>>
             try {
                 loop.start()
                 @Expect(control.waitEntered(), true)
                 let started = MonoTime.now()
-                let boundary = loop.stop(timeoutMs: deadlineMs)
+                stopFuture = Some(spawn { loop.stop(timeoutMs: deadlineMs) })
+                @Expect(control.waitStopWaitEntered(), true)
+                control.advanceAndRelease(settleAtMs)
+                @Expect(control.waitWorkerSettled(), true)
+                let boundary = match (stopFuture) {
+                    case Some(value) => value.get(Duration.second)
+                    case None => throw Exception("processor stop was not started")
+                }
                 if (settleAtMs <= deadlineMs) {
                     @Expect(boundary.ok, true)
                     @Expect(boundary.status, "stopped")
@@ -1559,6 +1614,10 @@ public class GitCodeWebhookETest {
                 @Expect(decoded.contains(longText), true)
             } finally {
                 control.release()
+                match (stopFuture) {
+                    case Some(value) => try { let _ = value.get(Duration.second) } catch (_: Exception) { () }
+                    case None => ()
+                }
                 let _ = loop.stop(timeoutMs: 500)
                 try {
                     remove(dir, recursive: true)

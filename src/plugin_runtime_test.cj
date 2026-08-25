@@ -365,6 +365,7 @@ public class GitCodeMonitorPluginRuntimeTest {
                 let started = MonoTime.now()
                 let timedOut = listener.stop(timeoutMs: timeoutMs)
                 @Expect(timedOut.ok, false)
+                @Expect(timedOut.status != "stopped", true)
                 @Expect(timedOut.serverClosed, false)
                 @Expect(timedOut.portReleased, false)
                 @Expect((MonoTime.now() - started).toMilliseconds() < 200, true)

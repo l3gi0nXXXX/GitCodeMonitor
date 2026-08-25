@@ -198,7 +198,6 @@ public class WebhookProcessorLoopRuntime {
                 (this.worker, this.workerGeneration, false)
             }
         }
-        this.beforeStopWaitForTest?()
         let elapsedMs = match (this.stopElapsedMsForTest) {
             case Some(provider) => max(0, provider())
             case None => max(0, (MonoTime.now() - started).toMilliseconds())
@@ -206,6 +205,7 @@ public class WebhookProcessorLoopRuntime {
         let remainingMs = max(0, boundedTimeout - elapsedMs)
         let settled = synchronized(this.lock) {
             if (remainingMs > 0) {
+                this.beforeStopWaitForTest?()
                 let _ = this.settledCondition.waitUntil(
                     { => (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0 },
                     timeout: Duration.millisecond * remainingMs
@@ -213,18 +213,23 @@ public class WebhookProcessorLoopRuntime {
             }
             (this.workerGeneration != current[1] || this.workerSettled) && this.inFlightEffects == 0
         }
+        let finishedElapsedMs = match (this.stopElapsedMsForTest) {
+            case Some(provider) => max(0, provider())
+            case None => max(0, (MonoTime.now() - started).toMilliseconds())
+        }
+        let settledWithinDeadline = settled && (current[2] || finishedElapsedMs <= boundedTimeout)
         synchronized(this.lock) {
-            if (settled && this.workerGeneration == current[1]) {
+            if (settledWithinDeadline && this.workerGeneration == current[1]) {
                 this.worker = None<Future<Unit>>
                 this.processorStatus = "stopped"
-            } else if (!settled) {
+            } else if (!settledWithinDeadline) {
                 this.processorStatus = "cleanup_pending"
             }
         }
         WebhookProcessorLoopStopResult(
-            settled,
-            if (settled) { "stopped" } else { "processor_stop_timeout" },
-            settled,
+            settledWithinDeadline,
+            if (settledWithinDeadline) { "stopped" } else { "processor_stop_timeout" },
+            settledWithinDeadline,
             durationMs: (MonoTime.now() - started).toMilliseconds()
         )
     }

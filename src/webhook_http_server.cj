@@ -402,7 +402,7 @@ public class WebhookHttpServerRuntime {
         let bounded = this.waitServeWorkerDone(boundedTimeout)
         appendGcmListenerDiagnostic("stop_wait_worker_done", detail: "bounded=${bounded}")
         let portReleased = if (serverClosed && bounded) {
-            this.verifyPortReleased(current[4], current[6])
+            this.verifyPortReleased(current[4], current[6], deadline)
         } else {
             false
         }
@@ -604,25 +604,32 @@ public class WebhookHttpServerRuntime {
         }
     }
 
-    private func verifyPortReleased(expectedGeneration: Int64, hadServer: Bool): Bool {
+    private func verifyPortReleased(expectedGeneration: Int64, hadServer: Bool, deadline: MonoTime): Bool {
         if (!hadServer || !this.config.webhook.enabled) { return true }
         let host = this.config.webhook.bindHost.trimAscii()
         if (host != "127.0.0.1" && host != "localhost" && host != "::1") { return false }
-        let identityMatches = synchronized(this.lock) {
-            this.listenerGeneration == expectedGeneration && this.stopGate && this.server.isNone()
+        while (MonoTime.now() < deadline) {
+            let identityMatches = synchronized(this.lock) {
+                this.listenerGeneration == expectedGeneration && this.stopGate && this.server.isNone()
+            }
+            if (!identityMatches) { return false }
+            var rebound = false
+            try (socket = TcpServerSocket(bindAt: IPSocketAddress(host, UInt16(this.config.webhook.port)))) {
+                socket.bind()
+                rebound = true
+            } catch (_: Exception) {
+                rebound = false
+            }
+            if (rebound) {
+                return synchronized(this.lock) {
+                    this.listenerGeneration == expectedGeneration && this.stopGate && this.server.isNone()
+                }
+            }
+            let remainingMs = max(0, (deadline - MonoTime.now()).toMilliseconds())
+            if (remainingMs <= 0) { break }
+            try { sleep(Duration.millisecond * min(5, remainingMs)) } catch (_: Exception) { () }
         }
-        if (!identityMatches) { return false }
-        var rebound = false
-        try (socket = TcpServerSocket(bindAt: IPSocketAddress(host, UInt16(this.config.webhook.port)))) {
-            socket.bind()
-            rebound = true
-        } catch (_: Exception) {
-            rebound = false
-        }
-        if (!rebound) { return false }
-        synchronized(this.lock) {
-            this.listenerGeneration == expectedGeneration && this.stopGate && this.server.isNone()
-        }
+        false
     }
 }
 
