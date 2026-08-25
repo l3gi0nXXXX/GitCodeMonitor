@@ -2,6 +2,8 @@ package gitcodemonitor
 
 import std.collection.ArrayList
 import std.fs.{Directory, File, Path, exists, remove}
+import std.net.*
+import std.sync.*
 import std.time.*
 import std.unittest.testmacro.*
 import stdx.encoding.json.JsonValue
@@ -13,6 +15,36 @@ private class ThrowingWebhookCkbSender <: HttpSender {
         requests.add(request)
         throw Exception("ckb timeout token=secret /Users/alice/.metis 中文🚀")
     }
+}
+
+private class GcmWebhookShutdownLatch {
+    private let entered = AtomicBool(false)
+    private let released = AtomicBool(false)
+    public func block(): Unit {
+        this.entered.store(true)
+        while (!this.released.load()) {
+            try { sleep(Duration.millisecond) } catch (_: Exception) { () }
+        }
+    }
+    public func hasEntered(): Bool { this.entered.load() }
+    public func release(): Unit { this.released.store(true) }
+}
+
+private func gcmWebhookWaitUntil(predicate: () -> Bool, timeoutMs!: Int64 = 1000): Bool {
+    let deadline = MonoTime.now() + Duration.millisecond * max(1, timeoutMs)
+    while (!predicate() && MonoTime.now() < deadline) { sleep(Duration.millisecond * 2) }
+    predicate()
+}
+
+private func gcmWebhookTemporaryPort(): Int64 {
+    for (_ in 0..8) {
+        try (socket = TcpServerSocket(bindAt: 0u16)) {
+            socket.bind()
+            let port = Int64((socket.localAddress as IPSocketAddress)?.port ?? 0u16)
+            if (port > 0 && port != 18080) { return port }
+        }
+    }
+    0
 }
 
 @Test
@@ -428,6 +460,9 @@ public class GitCodeWebhookETest {
         @Expect(queue.enqueue(GitCodeWebhookDelivery("gcm1-disabled", "main", "Merge Request Hook", 1000, "payload-hash", "", "pending", 0, "", 0, "ip-hash"), mrMergePayload().toArray()).ok, true)
         let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
         let state = MonitorState()
+        var unicodeText = ""
+        for (_ in 0..512) { unicodeText += "中文🙂" }
+        state.addAudit(AuditRecord("s2-b1-unicode", status: "accepted", reason: unicodeText))
         let sink = GcmMemoryLineSink()
         let writer = GcmPluginStdioWriter(sink)
         let ckbSender = FakeHttpSender()
@@ -1128,6 +1163,185 @@ public class GitCodeWebhookETest {
         @Expect(stopped.serveWorkerDone, true)
         @Expect(stopped.stopBounded, true)
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func s1B1ListenerBurstStopIsBoundedAndIdempotent(): Unit {
+        let dir = tempDir("gcm-s1-b1-listener-burst")
+        let config = enabledConfig(dir.join("queue").toString())
+        let port = gcmWebhookTemporaryPort()
+        @Expect(port > 0, true)
+        config.webhook = WebhookReceiverConfig(
+            enabled: true,
+            bindHost: "127.0.0.1",
+            port: port,
+            publicBaseUrl: config.webhook.publicBaseUrl,
+            maxBodyBytes: config.webhook.maxBodyBytes,
+            queueDir: config.webhook.queueDir,
+            endpoints: config.webhook.endpoints,
+            processor: config.webhook.processor
+        )
+        let server = WebhookHttpServerRuntime(config, WebhookQueue(config.webhook.queueDir))
+        let futures = ArrayList<Future<Bool>>()
+        try {
+            @Expect(server.start().ok, true)
+            @Expect(gcmWebhookWaitUntil({ =>
+                try {
+                    CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300)).statusCode == 200
+                } catch (_: Exception) { false }
+            }), true)
+            for (i in 0..32) {
+                futures.add(spawn {
+                    try {
+                        let response = if (i % 2 == 0) {
+                            CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300))
+                        } else {
+                            CurlHttpSender().send(HttpRequestSpec(
+                                "POST",
+                                "http://127.0.0.1:${port}/webhooks/gitcode/main",
+                                headers: [
+                                    ("Content-Type", "application/json"),
+                                    ("X-GitCode-Token", "token-secret"),
+                                    ("X-GitCode-Event", "Merge Request Hook"),
+                                    ("X-GitCode-Delivery", "s1-b1-${i}")
+                                ],
+                                body: mrPayload(),
+                                timeoutMs: 300
+                            ))
+                        }
+                        response.statusCode == 200 || response.statusCode == 202
+                    } catch (_: Exception) {
+                        true
+                    }
+                })
+            }
+            sleep(Duration.millisecond * 10)
+            let first = server.stop(timeoutMs: 500)
+            let second = server.stop(timeoutMs: 500)
+            @Expect(first.serverClosed, true)
+            @Expect(first.status == "stopped" || first.status == "worker_stop_timeout", true)
+            @Expect(second.serverClosed, true)
+            @Expect(second.status, "already_stopped")
+            @Expect(gcmWebhookWaitUntil({ =>
+                try {
+                    CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300)).statusCode != 200
+                } catch (_: Exception) { true }
+            }, timeoutMs: 500), true)
+            var settled: Int64 = 0
+            for (future in futures) {
+                try { let _ = future.get(Duration.second); settled++ } catch (_: Exception) { settled++ }
+            }
+            @Expect(settled, 32)
+            @Expect(server.snapshot().activeRequestCount, 0)
+        } finally {
+            let _ = server.stop(timeoutMs: 500)
+            for (future in futures) {
+                future.cancel()
+                try { let _ = future.get(Duration.millisecond * 500) } catch (_: Exception) { () }
+            }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2B1ProcessorTimeoutFencesLateAcceptedFrame(): Unit {
+        let dir = tempDir("gcm-s2-b1-processor-fence")
+        let config = enabledConfig(dir.join("queue").toString())
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(
+            GitCodeWebhookDelivery("s2-b1", "main", "Merge Request Hook", 1000, "payload-s2-b1", "", "pending", 0, "", 0, "ip-hash"),
+            mrPayload().toArray()
+        ).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = MonitorState()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        let latch = GcmWebhookShutdownLatch()
+        let loop = WebhookProcessorLoopRuntime(
+            config,
+            runtime,
+            state,
+            queue,
+            idleSleepMs: 1,
+            beforeExternalEffectForTest: Some<() -> Unit>({ => latch.block() })
+        )
+        try {
+            loop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
+            @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
+            let timedOut = loop.stop(timeoutMs: 20)
+            @Expect(timedOut.ok, false)
+            @Expect(timedOut.status, "processor_stop_timeout")
+            @Expect(timedOut.workerSettled, false)
+            latch.release()
+            let settled = loop.stop(timeoutMs: 500)
+            @Expect(settled.ok, true)
+            @Expect(settled.status, "stopped")
+            @Expect(sink.lines.size, 0)
+            let stateBytes = File.readFrom(Path(config.statePath))
+            @Expect(stateBytes.size > 0, true)
+            let decodedState = try { String.fromUtf8(stateBytes) } catch (_: Exception) { "" }
+            @Expect(decodedState.isEmpty(), false)
+        } finally {
+            latch.release()
+            let _ = loop.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2P1CompletedBatchPersistsAndOldHeartbeatCannotPolluteRestart(): Unit {
+        let dir = tempDir("gcm-s2-p1-restart")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.statePath = dir.join("state-中文🙂.json").toString()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        @Expect(queue.enqueue(
+            GitCodeWebhookDelivery("s2-p1", "main", "Merge Request Hook", 1000, "payload-s2-p1", "", "pending", 0, "", 0, "ip-hash"),
+            mrPayload().toArray()
+        ).ok, true)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = runtime.store.load()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        let processed = processWebhookBatch(config, runtime, state, queue, nowMs: 2000, maxItems: 1, eventWriter: Some<GcmPluginStdioWriter>(writer))
+        @Expect(processed.ok, true)
+        @Expect(processed.processed, 1)
+        @Expect(sink.lines.size, 1)
+        @Expect(decodeServiceFrame(sink.lines[0]).ok, true)
+        let leasePath = dir.join("lease.json").toString()
+        let oldLease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s2-p1-old", 701, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, oldLease, intervalMs: 5)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let loop = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        try {
+            @Expect(writeGcmPluginLease(leasePath, oldLease).ok, true)
+            heartbeat.start()
+            let stopped = shutdownGcmPluginRuntime(
+                runtime,
+                state,
+                Some<String>(leasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+                loop,
+                listener,
+                reason: "s2_p1_restart",
+                timeoutMs: 2000
+            )
+            @Expect(stopped.ok, true)
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
+            let replacement = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s2-p1-new", 702, 202, "127.0.0.1", 0, 3000, 3000, "running", "")
+            @Expect(writeGcmPluginLease(leasePath, replacement).ok, true)
+            @Expect(heartbeat.tickOnce(4000).status, "heartbeat_stopping")
+            let reloaded = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender())).store.load()
+            @Expect(reloaded.hasSeen("gitcode:cangjie/compiler:pr:71"), true)
+            let finalLease = readGcmPluginLease(leasePath).lease
+            @Expect(finalLease.sessionId, "session-s2-p1-new")
+            @Expect(finalLease.pid, 702)
+            @Expect(finalLease.state, "running")
+        } finally {
+            let _ = heartbeat.stop(timeoutMs: 500)
+            let _ = loop.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
     }
 
     @TestCase

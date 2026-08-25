@@ -1,8 +1,54 @@
 package gitcodemonitor
 
 import std.fs.{Directory, File, Path, exists, remove}
-import std.time.DateTime
+import std.net.*
+import std.sync.*
+import std.time.*
 import std.unittest.testmacro.*
+
+private class GcmShutdownTestLatch {
+    private let entered = AtomicBool(false)
+    private let released = AtomicBool(false)
+
+    public func block(): Unit {
+        this.entered.store(true)
+        while (!this.released.load()) {
+            try { sleep(Duration.millisecond) } catch (_: Exception) { () }
+        }
+    }
+
+    public func hasEntered(): Bool { this.entered.load() }
+    public func release(): Unit { this.released.store(true) }
+}
+
+private func gcmShutdownWaitUntil(predicate: () -> Bool, timeoutMs!: Int64 = 1000): Bool {
+    let deadline = MonoTime.now() + Duration.millisecond * max(1, timeoutMs)
+    while (!predicate() && MonoTime.now() < deadline) {
+        sleep(Duration.millisecond * 2)
+    }
+    predicate()
+}
+
+private func gcmShutdownTemporaryPort(): Int64 {
+    for (_ in 0..8) {
+        try (socket = TcpServerSocket(bindAt: 0u16)) {
+            socket.bind()
+            let port = (socket.localAddress as IPSocketAddress)?.port ?? 0u16
+            let value = Int64(port)
+            if (value > 0 && value != 18080) { return value }
+        }
+    }
+    0
+}
+
+private func gcmShutdownPortAcceptsHealth(port: Int64): Bool {
+    if (port <= 0) { return false }
+    try {
+        CurlHttpSender().send(HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300)).statusCode == 200
+    } catch (_: Exception) {
+        false
+    }
+}
 
 @Test
 public class GitCodeMonitorPluginRuntimeTest {
@@ -57,6 +103,355 @@ public class GitCodeMonitorPluginRuntimeTest {
         let handled = handleGcmPluginInputLine(encodeServiceFrame(scanFrame).trimAscii(), config, runtime, state)
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
         handled.frame.payload
+    }
+
+    @TestCase
+    public func s1U1ShutdownClosesIngressBeforeBlockedHeartbeat(): Unit {
+        let dir = tempRuntimeDir("gcm-s1-u1-ingress-first")
+        let port = gcmShutdownTemporaryPort()
+        @Expect(port > 0, true)
+        let config = defaultConfig()
+        config.statePath = dir.join("state.json").toString()
+        config.webhook = WebhookReceiverConfig(
+            enabled: true,
+            bindHost: "127.0.0.1",
+            port: port,
+            queueDir: dir.join("queue").toString(),
+            endpoints: [WebhookEndpointConfig("main", "/webhooks/gitcode/main", token: "fake-s1-token")],
+            processor: WebhookProcessorConfig(enabled: false)
+        )
+        let runtime = RuntimeContainer(config)
+        let state = runtime.store.load()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let processor = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s1-u1", 101, 202, "127.0.0.1", port, 1000, 1000, "running", "")
+        let heartbeatLatch = GcmShutdownTestLatch()
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(
+            leasePath,
+            lease,
+            intervalMs: 1,
+            beforeWriteForTest: Some<() -> Unit>({ => heartbeatLatch.block() })
+        )
+        var shutdownFuture = None<Future<GcmPluginShutdownResult>>
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            @Expect(listener.start().ok, true)
+            @Expect(gcmShutdownWaitUntil({ => gcmShutdownPortAcceptsHealth(port) }), true)
+            heartbeat.start()
+            @Expect(gcmShutdownWaitUntil({ => heartbeatLatch.hasEntered() }), true)
+            shutdownFuture = Some(spawn {
+                shutdownGcmPluginRuntime(
+                    runtime,
+                    state,
+                    Some<String>(leasePath),
+                    Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+                    processor,
+                    listener,
+                    reason: "s1_u1_blocked_中文🙂"
+                )
+            })
+            @Expect(gcmShutdownWaitUntil({ => !gcmShutdownPortAcceptsHealth(port) }, timeoutMs: 500), true)
+            @Expect(heartbeatLatch.hasEntered(), true)
+        } finally {
+            heartbeatLatch.release()
+            match (shutdownFuture) {
+                case Some(value) => try { let _ = value.get(Duration.second * 3) } catch (_: Exception) { () }
+                case None => ()
+            }
+            heartbeat.stop()
+            processor.stop()
+            listener.stop()
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s1P1StopFrameAndEofUseRealMainWithFrameOnlyStdout(): Unit {
+        for (mode in ["stop", "eof"]) {
+            let dir = tempRuntimeDir("gcm-s1-p1-${mode}")
+            let port = gcmShutdownTemporaryPort()
+            @Expect(port > 0, true)
+            let configPath = dir.join("config.json").toString()
+            let statePath = dir.join("state.json").toString()
+            let stdinPath = dir.join("stdin.txt").toString()
+            writeConfig(
+                configPath,
+                text: "{" +
+                    "\"monitor\":{\"fullScanIntervalMinutes\":10,\"dryRun\":true,\"statePath\":\"${statePath}\"}," +
+                    "\"gitcode\":{\"baseUrl\":\"https://api.gitcode.invalid/api/v5\",\"token\":\"fake-s1-token\",\"webhook\":{" +
+                    "\"enabled\":true,\"bindHost\":\"127.0.0.1\",\"port\":${port},\"queueDir\":\"${dir.join("queue").toString()}\"," +
+                    "\"processor\":{\"enabled\":false},\"endpoints\":[{\"id\":\"main\",\"path\":\"/webhooks/gitcode/main\",\"token\":\"fake-s1-token\",\"allowedEvents\":[\"Merge Request Hook\"]}]}}}"
+            )
+            let sink = GcmMemoryLineSink()
+            if (mode == "stop") {
+                let stopFrame = ServiceFrame(
+                    "request",
+                    "s1-p1-stop",
+                    GCM_SERVICE_PLUGIN_ID,
+                    method: "stop",
+                    correlationId: "corr-s1-p1-stop",
+                    payload: "{}"
+                )
+                File.writeTo(Path(stdinPath), (encodeServiceFrame(stopFrame).trimAscii() + "\n").toArray())
+            } else {
+                File.writeTo(Path(stdinPath), "".toArray())
+            }
+            try {
+                @Expect(gcmPluginMain(
+                    ["--config", configPath],
+                    stdinPathForTest: stdinPath,
+                    lineSinkForTest: Some<GcmPluginLineSink>(sink),
+                    disableLeaseForTest: true
+                ), 0)
+                @Expect(sink.lines.size, if (mode == "stop") { 2 } else { 1 })
+                for (line in sink.lines) {
+                    @Expect(decodeServiceFrame(line).ok, true)
+                    @Expect(line.contains("fake-s1-token"), false)
+                    @Expect(line.contains("/Users/"), false)
+                }
+                if (mode == "stop") {
+                    @Expect(decodeServiceFrame(sink.lines[1]).frame.correlationId, "corr-s1-p1-stop")
+                }
+                @Expect(gcmShutdownPortAcceptsHealth(port), false)
+            } finally {
+                try { remove(dir, recursive: true) } catch (_: Exception) { () }
+            }
+        }
+    }
+
+    @TestCase
+    public func s1N1OrphanShutdownClosesIngressBeforeBlockedProcessor(): Unit {
+        let dir = tempRuntimeDir("gcm-s1-n1-orphan")
+        let port = gcmShutdownTemporaryPort()
+        let config = defaultConfig()
+        config.statePath = dir.join("state.json").toString()
+        config.webhook = WebhookReceiverConfig(
+            enabled: true,
+            bindHost: "127.0.0.1",
+            port: port,
+            queueDir: dir.join("queue").toString(),
+            endpoints: [WebhookEndpointConfig("main", "/webhooks/gitcode/main", token: "fake-s1-token", allowedEvents: ["Merge Request Hook"])],
+            processor: WebhookProcessorConfig(enabled: true)
+        )
+        let runtime = RuntimeContainer(config)
+        let state = runtime.store.load()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let processorLatch = GcmShutdownTestLatch()
+        let processor = WebhookProcessorLoopRuntime(
+            config,
+            runtime,
+            state,
+            queue,
+            idleSleepMs: 1,
+            beforeTickForTest: Some<() -> Unit>({ => processorLatch.block() })
+        )
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s1-n1", 601, 202, "127.0.0.1", port, 1000, 1000, "orphan_detected", "parent_lost")
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        var orphanFuture = None<Future<GcmPluginOrphanHandleResult>>
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            @Expect(listener.start().ok, true)
+            @Expect(gcmShutdownWaitUntil({ => gcmShutdownPortAcceptsHealth(port) }), true)
+            processor.start()
+            @Expect(gcmShutdownWaitUntil({ => processorLatch.hasEntered() }), true)
+            orphanFuture = Some(spawn {
+                gcmPluginHandleOrphanForTest(leasePath, writer, listener, processor)
+            })
+            @Expect(gcmShutdownWaitUntil({ => !gcmShutdownPortAcceptsHealth(port) }, timeoutMs: 500), true)
+            processorLatch.release()
+            match (orphanFuture) {
+                case Some(value) =>
+                    let handled = value.get(Duration.second * 3)
+                    @Expect(handled.listenerStopped, true)
+                    @Expect(handled.processorStopped, true)
+                case None => @Expect(false, true)
+            }
+            @Expect(sink.lines.size, 1)
+            @Expect(decodeServiceFrame(sink.lines[0]).ok, true)
+            @Expect(sink.lines[0].contains("/Users/"), false)
+        } finally {
+            processorLatch.release()
+            match (orphanFuture) {
+                case Some(value) => try { let _ = value.get(Duration.second * 3) } catch (_: Exception) { () }
+                case None => ()
+            }
+            let _ = processor.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2U1IdleWorkersSettleAndLeaseStopsWithinSharedDeadline(): Unit {
+        let dir = tempRuntimeDir("gcm-s2-u1-idle-stop")
+        let config = defaultConfig()
+        config.statePath = dir.join("state-中文🙂.json").toString()
+        config.webhook = WebhookReceiverConfig(enabled: false, queueDir: dir.join("queue").toString())
+        let runtime = RuntimeContainer(config)
+        let state = runtime.store.load()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let processor = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        processor.start()
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-s2-u1", 301, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease, intervalMs: 5)
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            heartbeat.start()
+            let stopped = shutdownGcmPluginRuntime(
+                runtime,
+                state,
+                Some<String>(leasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+                processor,
+                listener,
+                reason: "s2_u1_中文🙂",
+                timeoutMs: 2000
+            )
+            @Expect(stopped.ok, true)
+            @Expect(stopped.status, "stopped")
+            @Expect(stopped.portReleased, true)
+            @Expect(stopped.processorStatus, "stopped")
+            @Expect(stopped.heartbeatStatus, "stopped")
+            @Expect(stopped.stateStatus, "saved")
+            @Expect(stopped.leaseStatus, "ok")
+            @Expect(stopped.durationMs < 2000, true)
+            @Expect(stopped.reason.contains("中文🙂"), true)
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
+        } finally {
+            let _ = heartbeat.stop(timeoutMs: 500)
+            let _ = processor.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1TimedOutHeartbeatCannotOverwriteReplacementLease(): Unit {
+        let dir = tempRuntimeDir("gcm-s2-n1-heartbeat-fence")
+        let leasePath = dir.join("lease.json").toString()
+        let oldLease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-old", 401, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let replacement = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-new", 402, 202, "127.0.0.1", 0, 2000, 2000, "running", "")
+        let latch = GcmShutdownTestLatch()
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(
+            leasePath,
+            oldLease,
+            intervalMs: 1,
+            beforeWriteForTest: Some<() -> Unit>({ => latch.block() })
+        )
+        try {
+            @Expect(writeGcmPluginLease(leasePath, oldLease).ok, true)
+            heartbeat.start()
+            @Expect(gcmShutdownWaitUntil({ => latch.hasEntered() }), true)
+            let timedOut = heartbeat.stop(timeoutMs: 20)
+            @Expect(timedOut.ok, false)
+            @Expect(timedOut.status, "heartbeat_stop_timeout")
+            @Expect(timedOut.workerSettled, false)
+            @Expect(writeGcmPluginLease(leasePath, replacement).ok, true)
+            latch.release()
+            let settled = heartbeat.stop(timeoutMs: 500)
+            @Expect(settled.ok, true)
+            let loaded = readGcmPluginLease(leasePath)
+            @Expect(loaded.ok, true)
+            @Expect(loaded.lease.sessionId, "session-new")
+            @Expect(loaded.lease.pid, 402)
+            @Expect(loaded.lease.state, "running")
+
+            let badStateParent = dir.join("state-parent-file")
+            File.writeTo(badStateParent, "not-a-directory".toArray())
+            let failureConfig = defaultConfig()
+            failureConfig.statePath = badStateParent.join("state.json").toString()
+            failureConfig.webhook = WebhookReceiverConfig(enabled: false, queueDir: dir.join("failure-queue").toString())
+            let failureRuntime = RuntimeContainer(failureConfig)
+            let failureState = failureRuntime.store.load()
+            let failureQueue = WebhookQueue(failureConfig.webhook.queueDir)
+            let failureLeasePath = dir.join("failure-lease.json").toString()
+            let failureLease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-state-failure", 403, 202, "127.0.0.1", 0, 3000, 3000, "running", "")
+            let failureHeartbeat = GcmPluginLeaseHeartbeatRuntime(failureLeasePath, failureLease)
+            @Expect(writeGcmPluginLease(failureLeasePath, failureLease).ok, true)
+            let failureShutdown = shutdownGcmPluginRuntime(
+                failureRuntime,
+                failureState,
+                Some<String>(failureLeasePath),
+                Some<GcmPluginLeaseHeartbeatRuntime>(failureHeartbeat),
+                WebhookProcessorLoopRuntime(failureConfig, failureRuntime, failureState, failureQueue),
+                WebhookHttpServerRuntime(failureConfig, failureQueue),
+                reason: "state_failure_token=fake /Users/fake/.gcm 中文🙂",
+                timeoutMs: 500
+            )
+            @Expect(failureShutdown.ok, false)
+            @Expect(failureShutdown.status, "cleanup_pending")
+            @Expect(failureShutdown.stateStatus, "state_flush_failed")
+            @Expect(failureShutdown.portReleased, true)
+            @Expect(failureShutdown.leaseStatus, "ok")
+            @Expect(failureShutdown.reason.contains("token=fake"), false)
+            @Expect(failureShutdown.reason.contains("/Users/"), false)
+            @Expect(failureShutdown.reason, "[REDACTED]")
+        } finally {
+            latch.release()
+            let _ = heartbeat.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1LeaseReadModifyWriteSerializesReplacementIdentity(): Unit {
+        let dir = tempRuntimeDir("gcm-s2-p1-lease-rmw")
+        let leasePath = dir.join("lease.json").toString()
+        let oldLease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-rmw-old", 501, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let replacement = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-rmw-new", 502, 202, "127.0.0.1", 0, 2000, 2000, "running", "")
+        let latch = GcmShutdownTestLatch()
+        let replacementDone = AtomicBool(false)
+        var stoppedFuture = None<Future<GcmPluginLeaseIoResult>>
+        var replacementFuture = None<Future<GcmPluginLeaseIoResult>>
+        try {
+            @Expect(writeGcmPluginLease(leasePath, oldLease).ok, true)
+            stoppedFuture = Some(spawn {
+                markGcmPluginLeaseStoppedIfIdentityMatches(
+                    leasePath,
+                    oldLease,
+                    nowMs: 3000,
+                    afterReadForTest: Some<() -> Unit>({ => latch.block() })
+                )
+            })
+            @Expect(gcmShutdownWaitUntil({ => latch.hasEntered() }), true)
+            replacementFuture = Some(spawn {
+                let result = writeGcmPluginLease(leasePath, replacement)
+                replacementDone.store(true)
+                result
+            })
+            sleep(Duration.millisecond * 20)
+            @Expect(replacementDone.load(), false)
+            latch.release()
+            match (stoppedFuture) {
+                case Some(value) => @Expect(value.get(Duration.second).ok, true)
+                case None => @Expect(false, true)
+            }
+            match (replacementFuture) {
+                case Some(value) => @Expect(value.get(Duration.second).ok, true)
+                case None => @Expect(false, true)
+            }
+            let loaded = readGcmPluginLease(leasePath)
+            @Expect(loaded.lease.sessionId, "session-rmw-new")
+            @Expect(loaded.lease.state, "running")
+        } finally {
+            latch.release()
+            match (stoppedFuture) {
+                case Some(value) => try { let _ = value.get(Duration.second) } catch (_: Exception) { () }
+                case None => ()
+            }
+            match (replacementFuture) {
+                case Some(value) => try { let _ = value.get(Duration.second) } catch (_: Exception) { () }
+                case None => ()
+            }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
     }
 
     @TestCase
@@ -331,17 +726,24 @@ public class GitCodeMonitorPluginRuntimeTest {
         processorLoop.start()
         let leasePath = dir.join("lease.json").toString()
         let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "session-p1-n001", 101, 202, "127.0.0.1", 19094, 1000, 1000, "running", "")
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease)
         @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
 
         let stopFrame = ServiceFrame("request", "stop-p1-n001", GCM_SERVICE_PLUGIN_ID, method: "stop", correlationId: "corr-p1-n001-stop", payload: "{}")
         let handled = handleGcmPluginInputLineWithJobs(encodeServiceFrame(stopFrame).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1))
         @Expect(handled.shouldStop, true)
 
-        let _ = runtime.store.save(state)
-        @Expect(markGcmPluginLeaseStopped(leasePath, nowMs: 2000).ok, true)
-        processorLoop.stop()
-        listener.stop()
+        let stopped = shutdownGcmPluginRuntime(
+            runtime,
+            state,
+            Some<String>(leasePath),
+            Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+            processorLoop,
+            listener,
+            reason: "historical_stop_frame"
+        )
 
+        @Expect(stopped.ok, true)
         @Expect(exists(Path(config.statePath)), true)
         @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
         let processorStatus = processorLoop.snapshot().processorStatus

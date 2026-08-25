@@ -219,20 +219,22 @@ public func gcmPluginHandleOrphanForTest(leasePath: String, writer: GcmPluginStd
 }
 
 func gcmPluginHandleOrphan(leasePath: String, writer: GcmPluginStdioWriter, listener: WebhookHttpServerRuntime, processorLoop: WebhookProcessorLoopRuntime): GcmPluginOrphanHandleResult {
+    let deadline = MonoTime.now() + Duration.millisecond * 2500
+    let listenerResult = listener.stop(timeoutMs: 500)
+    let remaining = (deadline - MonoTime.now()).toMilliseconds()
+    let processorResult = processorLoop.stop(timeoutMs: max(0, remaining))
     let loaded = readGcmPluginLease(leasePath)
     var frameEmitted = false
     if (loaded.ok) {
         writer.writeFrame(gcmPluginOrphanDetectedFrame(loaded.lease))
         frameEmitted = true
     }
-    processorLoop.stop()
-    listener.stop()
     let processorStatus = processorLoop.snapshot().processorStatus
     let listenerSnapshot = listener.snapshot()
     let listenerStatus = listenerSnapshot.listenerStatus
-    let processorStopped = processorStatus == "stopped" || processorStatus == "disabled" || processorStatus == "not_started"
-    let listenerStopped = (listenerStatus == "stopped" || listenerStatus == "disabled" || listenerStatus == "not_started") && listenerSnapshot.serveWorkerDone && listenerSnapshot.stopBounded
-    GcmPluginOrphanHandleResult(true, frameEmitted, processorStopped, listenerStopped, if (loaded.ok) { "handled" } else { "lease_unavailable" })
+    let processorStopped = processorResult.ok && (processorStatus == "stopped" || processorStatus == "disabled" || processorStatus == "not_started")
+    let listenerStopped = listenerResult.serverClosed && listenerResult.workerSettled && (listenerStatus == "stopped" || listenerStatus == "disabled" || listenerStatus == "not_started")
+    GcmPluginOrphanHandleResult(processorStopped && listenerStopped, frameEmitted, processorStopped, listenerStopped, if (loaded.ok) { "handled" } else { "lease_unavailable" })
 }
 
 public func gcmPluginOrphanDetectedFrame(lease: GcmPluginLease): ServiceFrame {

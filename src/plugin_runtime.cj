@@ -5,7 +5,7 @@ import std.env.{getProcessId, getStdOut, getVariable}
 import std.fs.{File, OpenMode, Path, exists}
 import std.io.StringReader
 import std.sync.Mutex
-import std.time.DateTime
+import std.time.*
 import stdx.encoding.json.{JsonObject, JsonValue}
 
 public class ServiceInitializeRequest {
@@ -515,29 +515,131 @@ private func readGcmPluginStdioLine(reader: StringReader<File>): Option<String> 
     }
 }
 
-private func shutdownGcmPluginRuntime(
+public class GcmPluginShutdownResult {
+    public let ok: Bool
+    public let status: String
+    public let reason: String
+    public let listenerStatus: String
+    public let portReleased: Bool
+    public let processorStatus: String
+    public let heartbeatStatus: String
+    public let stateStatus: String
+    public let leaseStatus: String
+    public let durationMs: Int64
+
+    public init(
+        ok: Bool,
+        status: String,
+        reason: String,
+        listenerStatus: String,
+        portReleased: Bool,
+        processorStatus: String,
+        heartbeatStatus: String,
+        stateStatus: String,
+        leaseStatus: String,
+        durationMs: Int64
+    ) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.reason = redactServicePayload(reason.trimAscii()).text
+        this.listenerStatus = listenerStatus.trimAscii()
+        this.portReleased = portReleased
+        this.processorStatus = processorStatus.trimAscii()
+        this.heartbeatStatus = heartbeatStatus.trimAscii()
+        this.stateStatus = stateStatus.trimAscii()
+        this.leaseStatus = leaseStatus.trimAscii()
+        this.durationMs = durationMs
+    }
+}
+
+private class GcmPluginShutdownDeadline {
+    private let deadline: MonoTime
+    public init(timeoutMs: Int64) {
+        this.deadline = MonoTime.now() + Duration.millisecond * max(1, timeoutMs)
+    }
+    public func remainingMs(): Int64 {
+        let remaining = (this.deadline - MonoTime.now()).toMilliseconds()
+        if (remaining > 0) { remaining } else { 0 }
+    }
+}
+
+public func shutdownGcmPluginRuntime(
     runtime: RuntimeContainer,
     state: MonitorState,
     leasePath: ?String,
     heartbeat: ?GcmPluginLeaseHeartbeatRuntime,
     processorLoop: WebhookProcessorLoopRuntime,
     listener: WebhookHttpServerRuntime,
-    reason!: String = "shutdown"
-): Unit {
+    reason!: String = "shutdown",
+    timeoutMs!: Int64 = 2500
+): GcmPluginShutdownResult {
+    let started = MonoTime.now()
+    let deadline = GcmPluginShutdownDeadline(timeoutMs)
     appendGcmRuntimeDiagnostic("plugin_shutdown", detail: "reason=${reason.trimAscii()}")
-    heartbeat?.stop()
-    let _ = runtime.store.save(state)
-    match (leasePath) {
-        case Some(path) =>
-            let _ = markGcmPluginLeaseStopped(path, nowMs: DateTime.now().toUnixTimeStamp().toMilliseconds())
-        case None => ()
+    let listenerBudget = min(500, deadline.remainingMs())
+    let listenerResult = listener.stop(timeoutMs: listenerBudget)
+    appendGcmRuntimeDiagnostic("plugin_shutdown_listener_done", detail: "status=${listenerResult.status} serverClosed=${listenerResult.serverClosed} workerSettled=${listenerResult.workerSettled}")
+
+    let heartbeatResult = match (heartbeat) {
+        case Some(value) => value.stop(timeoutMs: deadline.remainingMs())
+        case None => GcmPluginLeaseHeartbeatStopResult(true, "not_started", true)
     }
-    processorLoop.stop()
-    listener.stop()
+    appendGcmRuntimeDiagnostic("plugin_shutdown_heartbeat_done", detail: "status=${heartbeatResult.status} workerSettled=${heartbeatResult.workerSettled}")
+
+    let processorResult = processorLoop.stop(timeoutMs: deadline.remainingMs())
+    appendGcmRuntimeDiagnostic("plugin_shutdown_processor_done", detail: "status=${processorResult.status} workerSettled=${processorResult.workerSettled}")
+
+    let stateBudgetAvailable = deadline.remainingMs() > 0
+    let stateSaved = if (!stateBudgetAvailable) {
+        false
+    } else {
+        runtime.store.save(state)
+    }
+    let stateStatus = if (stateSaved) { "saved" } else if (!stateBudgetAvailable) { "shutdown_deadline_exhausted" } else { "state_flush_failed" }
+    let leaseResult = match ((leasePath, heartbeat)) {
+        case (Some(path), Some(value)) =>
+            if (deadline.remainingMs() <= 0) {
+                GcmPluginLeaseIoResult(false, "shutdown_deadline_exhausted")
+            } else {
+                markGcmPluginLeaseStoppedIfIdentityMatches(
+                    path,
+                    value.leaseIdentity(),
+                    nowMs: DateTime.now().toUnixTimeStamp().toMilliseconds()
+                )
+            }
+        case (Some(_), None) => GcmPluginLeaseIoResult(false, "missing_lease_identity")
+        case (None, _) => GcmPluginLeaseIoResult(true, "not_configured")
+    }
+    let ok = listenerResult.serverClosed && listenerResult.workerSettled && heartbeatResult.ok && processorResult.ok && stateSaved && leaseResult.ok
+    let status = if (ok) { "stopped" } else { "cleanup_pending" }
+    appendGcmRuntimeDiagnostic(
+        "plugin_shutdown_done",
+        detail: "status=${status} listener=${listenerResult.status} processor=${processorResult.status} heartbeat=${heartbeatResult.status} state=${stateStatus} lease=${leaseResult.status}"
+    )
+    GcmPluginShutdownResult(
+        ok,
+        status,
+        reason,
+        listenerResult.status,
+        listenerResult.serverClosed,
+        processorResult.status,
+        heartbeatResult.status,
+        stateStatus,
+        leaseResult.status,
+        (MonoTime.now() - started).toMilliseconds()
+    )
 }
 
-public func gcmPluginMain(args: Array<String>): Int64 {
-    let writer = GcmPluginStdioWriter(GcmStdoutLineSink())
+public func gcmPluginMain(
+    args: Array<String>,
+    stdinPathForTest!: String = "",
+    lineSinkForTest!: ?GcmPluginLineSink = None<GcmPluginLineSink>,
+    disableLeaseForTest!: Bool = false
+): Int64 {
+    let writer = match (lineSinkForTest) {
+        case Some(sink) => GcmPluginStdioWriter(sink)
+        case None => GcmPluginStdioWriter(GcmStdoutLineSink())
+    }
     let configRef = pluginArgValue(args, "--config") ?? pluginArgValue(args, "configRef") ?? defaultConfigPath()
     let bootstrap = initializeGcmPlugin(ServiceInitializeRequest(GCM_SERVICE_PROTOCOL_VERSION, configRef: configRef, hostApis: ["host.audit.append"]))
     if (!bootstrap.ok) {
@@ -559,7 +661,8 @@ public func gcmPluginMain(args: Array<String>): Int64 {
     processorLoop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
     let startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
     var heartbeatRuntime: ?GcmPluginLeaseHeartbeatRuntime = None<GcmPluginLeaseHeartbeatRuntime>
-    let leasePath = match (buildGcmPluginLeaseFromEnv(loaded.config, startedAtMs)) {
+    let leaseFromEnv = if (disableLeaseForTest) { None<(String, GcmPluginLease, Bool)> } else { buildGcmPluginLeaseFromEnv(loaded.config, startedAtMs) }
+    let leasePath = match (leaseFromEnv) {
         case Some((leasePath, lease, _)) =>
             let _ = writeGcmPluginLease(leasePath, lease)
             let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease)
@@ -574,7 +677,11 @@ public func gcmPluginMain(args: Array<String>): Int64 {
         processorSnapshot: Some<WebhookProcessorLoopSnapshot>(processorLoop.snapshot())
     )
     writer.writeFrame(ServiceFrame("response", "initialize", GCM_SERVICE_PLUGIN_ID, method: "initialize", payload: gcmInitializeResponsePayload(initResult)))
-    try (stdinFile = File(gcmPluginStdinPath(), OpenMode.Read)) {
+    try (stdinFile = if (stdinPathForTest.trimAscii().isEmpty()) {
+        File(gcmPluginStdinPath(), OpenMode.Read)
+    } else {
+        File(stdinPathForTest.trimAscii(), OpenMode.Read)
+    }) {
         let stdin = StringReader<File>(stdinFile)
         while (true) {
             match (readGcmPluginStdioLine(stdin)) {

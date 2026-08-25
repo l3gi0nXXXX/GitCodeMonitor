@@ -67,6 +67,24 @@ public class WebhookHttpServerStartResult {
     }
 }
 
+public class WebhookHttpServerStopResult {
+    public let ok: Bool
+    public let status: String
+    public let serverClosed: Bool
+    public let workerSettled: Bool
+    public let durationMs: Int64
+    public let snapshot: WebhookHttpServerSnapshot
+
+    public init(ok: Bool, status: String, serverClosed: Bool, workerSettled: Bool, durationMs: Int64, snapshot: WebhookHttpServerSnapshot) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.serverClosed = serverClosed
+        this.workerSettled = workerSettled
+        this.durationMs = durationMs
+        this.snapshot = snapshot
+    }
+}
+
 public class WebhookBodyReadResult {
     public let ok: Bool
     public let status: String
@@ -187,7 +205,8 @@ public class WebhookHttpServerRuntime {
         }
     }
 
-    public func stop(): Unit {
+    public func stop(timeoutMs!: Int64 = 500): WebhookHttpServerStopResult {
+        let stopStarted = MonoTime.now()
         let current = synchronized(this.lock) {
             let s = this.server
             let worker = this.serveWorker
@@ -200,20 +219,31 @@ public class WebhookHttpServerRuntime {
         }
         appendGcmListenerDiagnostic("stop_enter", detail: "serverPresent=${current[0].isSome()} workerPresent=${current[1].isSome()} statusBefore=${current[2]} serveWorkerDoneBefore=${current[3]}")
         let closeStarted = DateTime.now().toUnixTimeStamp().toMilliseconds()
+        var serverClosed = current[0].isNone()
         appendGcmListenerDiagnostic("stop_server_close_enter", detail: "serverPresent=${current[0].isSome()}")
         try {
             current[0]?.close()
+            serverClosed = true
             let closeEnded = DateTime.now().toUnixTimeStamp().toMilliseconds()
             appendGcmListenerDiagnostic("stop_server_close_done", detail: "durationMs=${if (closeEnded >= closeStarted) { closeEnded - closeStarted } else { 0 }}")
         } catch (e: Exception) {
             let closeEnded = DateTime.now().toUnixTimeStamp().toMilliseconds()
-            appendGcmListenerDiagnostic("stop_server_close_exception", detail: "durationMs=${if (closeEnded >= closeStarted) { closeEnded - closeStarted } else { 0 }} errorHash=${redactServicePayload(e.message).rawHash}")
+            let diagnostic = redactServicePayload(e.message).rawHash
+            synchronized(this.lock) {
+                if (this.server.isNone() && current[0].isSome()) {
+                    this.server = current[0]
+                    this.listenerStatus = "degraded"
+                    this.lastError = diagnostic
+                }
+            }
+            appendGcmListenerDiagnostic("stop_server_close_exception", detail: "durationMs=${if (closeEnded >= closeStarted) { closeEnded - closeStarted } else { 0 }} errorHash=${diagnostic}")
         }
         appendGcmListenerDiagnostic("stop_worker_cancel_enter", detail: "workerPresent=${current[1].isSome()}")
         current[1]?.cancel()
         appendGcmListenerDiagnostic("stop_worker_cancel_done")
-        appendGcmListenerDiagnostic("stop_wait_worker_enter", detail: "timeoutMs=500")
-        let bounded = this.waitServeWorkerDone(500)
+        let boundedTimeout = max(0, timeoutMs)
+        appendGcmListenerDiagnostic("stop_wait_worker_enter", detail: "timeoutMs=${boundedTimeout}")
+        let bounded = this.waitServeWorkerDone(boundedTimeout)
         appendGcmListenerDiagnostic("stop_wait_worker_done", detail: "bounded=${bounded}")
         synchronized(this.lock) {
             this.stopBounded = bounded
@@ -221,6 +251,25 @@ public class WebhookHttpServerRuntime {
                 this.lastError = "serve_worker_stop_timeout"
             }
         }
+        let snapshot = this.snapshot()
+        let alreadyStopped = current[0].isNone() && current[1].isNone() && current[3]
+        let status = if (!serverClosed) {
+            "listener_close_failed"
+        } else if (!bounded) {
+            "worker_stop_timeout"
+        } else if (alreadyStopped) {
+            "already_stopped"
+        } else {
+            "stopped"
+        }
+        WebhookHttpServerStopResult(
+            serverClosed && bounded,
+            status,
+            serverClosed,
+            bounded,
+            (MonoTime.now() - stopStarted).toMilliseconds(),
+            snapshot
+        )
     }
 
     public func snapshot(): WebhookHttpServerSnapshot {
@@ -331,9 +380,12 @@ public class WebhookHttpServerRuntime {
     }
 
     private func waitServeWorkerDone(timeoutMs: Int64): Bool {
-        let boundedTimeout = if (timeoutMs <= 0) { 1 } else { timeoutMs }
-        let deadline = DateTime.now().toUnixTimeStamp().toMilliseconds() + boundedTimeout
-        while (DateTime.now().toUnixTimeStamp().toMilliseconds() <= deadline) {
+        let boundedTimeout = max(0, timeoutMs)
+        if (boundedTimeout == 0) {
+            return synchronized(this.lock) { this.serveWorkerDone }
+        }
+        let deadline = MonoTime.now() + Duration.millisecond * boundedTimeout
+        while (MonoTime.now() <= deadline) {
             let done = synchronized(this.lock) {
                 this.serveWorkerDone
             }

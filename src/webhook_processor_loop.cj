@@ -62,6 +62,20 @@ public class WebhookProcessorLoopTickResult {
     }
 }
 
+public class WebhookProcessorLoopStopResult {
+    public let ok: Bool
+    public let status: String
+    public let workerSettled: Bool
+    public let durationMs: Int64
+
+    public init(ok: Bool, status: String, workerSettled: Bool, durationMs!: Int64 = 0) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.workerSettled = workerSettled
+        this.durationMs = durationMs
+    }
+}
+
 public class WebhookProcessorLoopRuntime {
     private let config: MonitorConfig
     private let runtime: RuntimeContainer
@@ -72,9 +86,14 @@ public class WebhookProcessorLoopRuntime {
     private let maxConsecutiveWorkBatchesBeforeYield: Int64
     private let workYieldMs: Int64
     private let pluginStdioMode: Bool
+    private let beforeTickForTest: ?() -> Unit
+    private let beforeExternalEffectForTest: ?() -> Unit
     private let lock = Mutex()
+    private let settledCondition: Condition
     private let stopRequested = AtomicBool(false)
     private var worker: Option<Future<Unit>> = None
+    private var workerGeneration: Int64 = 0
+    private var workerSettled: Bool = true
     private var processorStatus: String = "not_started"
     private var lastBatchAtMs: Int64 = 0
     private var lastBatchClaimed: Int64 = 0
@@ -100,7 +119,9 @@ public class WebhookProcessorLoopRuntime {
         failureSleepMs!: Int64 = 5000,
         maxConsecutiveWorkBatchesBeforeYield!: Int64 = 10,
         workYieldMs!: Int64 = 1,
-        pluginStdioMode!: Bool = false
+        pluginStdioMode!: Bool = false,
+        beforeTickForTest!: ?() -> Unit = None<() -> Unit>,
+        beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>
     ) {
         this.config = config
         this.runtime = runtime
@@ -111,6 +132,11 @@ public class WebhookProcessorLoopRuntime {
         this.maxConsecutiveWorkBatchesBeforeYield = if (maxConsecutiveWorkBatchesBeforeYield <= 0) { 10 } else { maxConsecutiveWorkBatchesBeforeYield }
         this.workYieldMs = if (workYieldMs < 0) { 0 } else { workYieldMs }
         this.pluginStdioMode = pluginStdioMode
+        this.beforeTickForTest = beforeTickForTest
+        this.beforeExternalEffectForTest = beforeExternalEffectForTest
+        synchronized(this.lock) {
+            this.settledCondition = this.lock.condition()
+        }
     }
 
     public func start(eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>): Unit {
@@ -122,31 +148,83 @@ public class WebhookProcessorLoopRuntime {
             }
             this.processorStatus = "running"
             this.stopRequested.store(false)
+            this.workerGeneration++
+            let generation = this.workerGeneration
+            this.workerSettled = false
             this.worker = spawn {
-                this.runLoop(eventWriter)
+                try {
+                    this.runLoop(eventWriter, generation)
+                } finally {
+                    this.finishWorker(generation)
+                }
             }
         }
     }
 
-    public func stop(): Unit {
+    public func stop(timeoutMs!: Int64 = 2000): WebhookProcessorLoopStopResult {
+        let started = MonoTime.now()
+        let boundedTimeout = max(0, timeoutMs)
         this.stopRequested.store(true)
-        let existing = synchronized(this.lock) {
-            let current = this.worker
-            this.worker = None<Future<Unit>>
-            current
-        }
-        existing?.cancel()
-        try { existing?.get() } catch (_: Exception) { () }
-        synchronized(this.lock) {
-            if (this.processorStatus == "running") {
-                this.processorStatus = "stopped"
+        let current = synchronized(this.lock) {
+            if (this.worker.isNone() || this.workerSettled) {
+                this.worker = None<Future<Unit>>
+                if (this.processorStatus == "running" || this.processorStatus == "stopping" || this.processorStatus == "cleanup_pending") {
+                    this.processorStatus = "stopped"
+                }
+                (None<Future<Unit>>, this.workerGeneration, true)
+            } else {
+                this.processorStatus = "stopping"
+                (this.worker, this.workerGeneration, false)
             }
         }
+        current[0]?.cancel()
+        let settled = if (current[2]) {
+            true
+        } else if (boundedTimeout <= 0) {
+            false
+        } else {
+            synchronized(this.lock) {
+                let _ = this.settledCondition.waitUntil(
+                    { => this.workerGeneration != current[1] || this.workerSettled },
+                    timeout: Duration.millisecond * boundedTimeout
+                )
+                this.workerGeneration != current[1] || this.workerSettled
+            }
+        }
+        synchronized(this.lock) {
+            if (settled && this.workerGeneration == current[1]) {
+                this.worker = None<Future<Unit>>
+                this.processorStatus = "stopped"
+            } else if (!settled) {
+                this.processorStatus = "cleanup_pending"
+            }
+        }
+        WebhookProcessorLoopStopResult(
+            settled,
+            if (settled) { "stopped" } else { "processor_stop_timeout" },
+            settled,
+            durationMs: (MonoTime.now() - started).toMilliseconds()
+        )
     }
 
-    public func tick(nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds(), eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>): WebhookProcessorLoopTickResult {
+    public func tick(
+        nowMs!: Int64 = DateTime.now().toUnixTimeStamp().toMilliseconds(),
+        eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>,
+        effectAllowed!: ?() -> Bool = None<() -> Bool>
+    ): WebhookProcessorLoopTickResult {
         let result = try {
-            processWebhookBatch(this.config, this.runtime, this.state, this.queue, nowMs: nowMs, maxItems: this.config.webhook.processor.maxBatchSize, eventWriter: eventWriter, pluginStdioMode: this.pluginStdioMode)
+            processWebhookBatch(
+                this.config,
+                this.runtime,
+                this.state,
+                this.queue,
+                nowMs: nowMs,
+                maxItems: this.config.webhook.processor.maxBatchSize,
+                eventWriter: eventWriter,
+                pluginStdioMode: this.pluginStdioMode,
+                effectAllowed: effectAllowed,
+                beforeExternalEffectForTest: this.beforeExternalEffectForTest
+            )
         } catch (e: Exception) {
             this.recordProcessorLoopException(e)
         }
@@ -213,15 +291,38 @@ public class WebhookProcessorLoopRuntime {
         }
     }
 
-    private func runLoop(eventWriter: ?GcmPluginStdioWriter): Unit {
+    private func runLoop(eventWriter: ?GcmPluginStdioWriter, generation: Int64): Unit {
         while (!this.stopRequested.load() && !Thread.currentThread.hasPendingCancellation) {
+            this.beforeTickForTest?()
             let ticked = try {
-                this.tick(eventWriter: eventWriter)
+                this.tick(
+                    eventWriter: eventWriter,
+                    effectAllowed: Some<() -> Bool>({ => this.workerEffectAllowed(generation) })
+                )
             } catch (e: Exception) {
                 WebhookProcessorLoopTickResult(this.recordProcessorLoopException(e), this.failureSleepMs)
             }
             if (ticked.sleepMs > 0) {
                 sleep(Duration.millisecond * ticked.sleepMs)
+            }
+        }
+    }
+
+    private func workerEffectAllowed(generation: Int64): Bool {
+        if (this.stopRequested.load()) { return false }
+        synchronized(this.lock) {
+            this.workerGeneration == generation && !this.workerSettled && this.processorStatus == "running"
+        }
+    }
+
+    private func finishWorker(generation: Int64): Unit {
+        synchronized(this.lock) {
+            if (this.workerGeneration == generation) {
+                this.workerSettled = true
+                if (this.processorStatus == "running" || this.processorStatus == "stopping") {
+                    this.processorStatus = "stopped"
+                }
+                this.settledCondition.notifyAll()
             }
         }
     }

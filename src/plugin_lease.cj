@@ -1,7 +1,10 @@
 package gitcodemonitor
 
 import std.fs.{Directory, File, Path, exists, remove}
+import std.sync.Mutex
 import stdx.encoding.json.{JsonInt, JsonObject, JsonString, JsonValue}
+
+private let gcmPluginLeaseIoLock = Mutex()
 
 public class GcmPluginLease {
     public let pluginId: String
@@ -153,6 +156,12 @@ public func gcmPluginLeaseFromJson(root: JsonObject): GcmPluginLease {
 }
 
 public func writeGcmPluginLease(path: String, lease: GcmPluginLease): GcmPluginLeaseIoResult {
+    synchronized(gcmPluginLeaseIoLock) {
+        writeGcmPluginLeaseUnlocked(path, lease)
+    }
+}
+
+private func writeGcmPluginLeaseUnlocked(path: String, lease: GcmPluginLease): GcmPluginLeaseIoResult {
     if (path.trimAscii().isEmpty()) {
         return GcmPluginLeaseIoResult(false, "missing_lease_path")
     }
@@ -168,6 +177,12 @@ public func writeGcmPluginLease(path: String, lease: GcmPluginLease): GcmPluginL
 }
 
 public func readGcmPluginLease(path: String): GcmPluginLeaseIoResult {
+    synchronized(gcmPluginLeaseIoLock) {
+        readGcmPluginLeaseUnlocked(path)
+    }
+}
+
+private func readGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult {
     if (path.trimAscii().isEmpty()) {
         return GcmPluginLeaseIoResult(false, "missing_lease_path")
     }
@@ -184,6 +199,12 @@ public func readGcmPluginLease(path: String): GcmPluginLeaseIoResult {
 }
 
 public func removeGcmPluginLease(path: String): GcmPluginLeaseIoResult {
+    synchronized(gcmPluginLeaseIoLock) {
+        removeGcmPluginLeaseUnlocked(path)
+    }
+}
+
+private func removeGcmPluginLeaseUnlocked(path: String): GcmPluginLeaseIoResult {
     if (path.trimAscii().isEmpty()) {
         return GcmPluginLeaseIoResult(false, "missing_lease_path")
     }
@@ -197,15 +218,60 @@ public func removeGcmPluginLease(path: String): GcmPluginLeaseIoResult {
 }
 
 public func markGcmPluginLeaseStopped(path: String, nowMs!: Int64): GcmPluginLeaseIoResult {
-    let loaded = readGcmPluginLease(path)
-    if (!loaded.ok) { return loaded }
-    writeGcmPluginLease(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""))
+    synchronized(gcmPluginLeaseIoLock) {
+        let loaded = readGcmPluginLeaseUnlocked(path)
+        if (!loaded.ok) { return loaded }
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""))
+    }
+}
+
+public func markGcmPluginLeaseStoppedIfIdentityMatches(
+    path: String,
+    expected: GcmPluginLease,
+    nowMs!: Int64,
+    afterReadForTest!: ?() -> Unit = None<() -> Unit>
+): GcmPluginLeaseIoResult {
+    synchronized(gcmPluginLeaseIoLock) {
+        let loaded = readGcmPluginLeaseUnlocked(path)
+        if (!loaded.ok) { return loaded }
+        afterReadForTest?()
+        if (!gcmPluginLeaseIdentityMatches(loaded.lease, expected)) {
+            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: loaded.lease)
+        }
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("stopped", nowMs, orphanReason: ""))
+    }
+}
+
+public func writeGcmPluginLeaseHeartbeatIfIdentityMatches(
+    path: String,
+    expected: GcmPluginLease,
+    nowMs: Int64,
+    afterReadForTest!: ?() -> Unit = None<() -> Unit>
+): GcmPluginLeaseIoResult {
+    synchronized(gcmPluginLeaseIoLock) {
+        let loaded = readGcmPluginLeaseUnlocked(path)
+        if (!loaded.ok) { return loaded }
+        afterReadForTest?()
+        if (!gcmPluginLeaseIdentityMatches(loaded.lease, expected)) {
+            return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: loaded.lease)
+        }
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withHeartbeat(nowMs))
+    }
+}
+
+public func gcmPluginLeaseIdentityMatches(actual: GcmPluginLease, expected: GcmPluginLease): Bool {
+    actual.pluginId == expected.pluginId &&
+        actual.sessionId == expected.sessionId &&
+        actual.pid == expected.pid &&
+        actual.startedAtMs == expected.startedAtMs
 }
 
 public func markGcmPluginLeaseOrphan(path: String, reason: String, nowMs!: Int64): GcmPluginLeaseIoResult {
-    let loaded = readGcmPluginLease(path)
-    if (!loaded.ok) { return loaded }
-    writeGcmPluginLease(path, loaded.lease.withState("orphan_detected", nowMs, orphanReason: reason))
+    synchronized(gcmPluginLeaseIoLock) {
+        let loaded = readGcmPluginLeaseUnlocked(path)
+        if (!loaded.ok) { return loaded }
+        writeGcmPluginLeaseUnlocked(path, loaded.lease.withState("orphan_detected", nowMs, orphanReason: reason))
+    }
 }
 
 public func classifyGcmPluginLease(lease: GcmPluginLease, nowMs: Int64, heartbeatTtlMs!: Int64 = 15000): GcmPluginLeaseClassification {

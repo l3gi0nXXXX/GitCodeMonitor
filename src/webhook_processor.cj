@@ -85,7 +85,9 @@ public func processWebhookBatch(
     maxItems!: Int64 = 20,
     eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>,
     ckbEventSinkSender!: ?HttpSender = None<HttpSender>,
-    pluginStdioMode!: Bool = false
+    pluginStdioMode!: Bool = false,
+    effectAllowed!: ?() -> Bool = None<() -> Bool>,
+    beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>
 ): WebhookBatchResult {
     if (!config.webhook.processor.enabled) {
         return WebhookBatchResult(true, "processor_disabled")
@@ -154,7 +156,9 @@ public func processWebhookBatch(
                     }
                     continue
                 }
-                let sent = if (ckbEventSinkCircuitIsOpen(config.ckbEventSink, state, nowMs)) {
+                let sent = if (!webhookExternalEffectAllowed(effectAllowed, beforeExternalEffectForTest)) {
+                    CkbEventSinkSendResult(false, "transient_failure", errorCode: "shutdown_fenced", diagnostic: "shutdown_fenced", method: "POST", path: CKB_EVENT_SINK_REPOSITORY_CHANGED_PATH)
+                } else if (ckbEventSinkCircuitIsOpen(config.ckbEventSink, state, nowMs)) {
                     appendGcmRuntimeDiagnostic("ckb_event_sink_circuit_open", detail: "eventIdHash=${hashRawPayload(event.eventId)}")
                     CkbEventSinkSendResult(false, "transient_failure", errorCode: "circuit_open", diagnostic: "circuit_open", method: "POST", path: CKB_EVENT_SINK_REPOSITORY_CHANGED_PATH)
                 } else {
@@ -297,7 +301,9 @@ public func processWebhookBatch(
                             emailCache: runtime.maintainerEmailLookupCache
                         )
                         let _ = runtime.maintainerContextStore.put(maintainerContext)
-                        emitGcmAcceptedScanEvent("webhook-${sanitizeDeliveryIdForPath(delivery.deliveryId)}", parsed.event, writer, discussionContext: discussionContext, maintainerContext: Some<GcmMaintainerContext>(maintainerContext))
+                        if (webhookExternalEffectAllowed(effectAllowed, beforeExternalEffectForTest)) {
+                            emitGcmAcceptedScanEvent("webhook-${sanitizeDeliveryIdForPath(delivery.deliveryId)}", parsed.event, writer, discussionContext: discussionContext, maintainerContext: Some<GcmMaintainerContext>(maintainerContext))
+                        }
                     case None => ()
                 }
             }
@@ -333,6 +339,19 @@ public func processWebhookBatch(
         stateSaveBytes: saved.bytes,
         diagnostic: if (queueTransitionFailed) { queueTransitionDiagnostic } else { saved.diagnostic }
     )
+}
+
+private func webhookExternalEffectAllowed(effectAllowed: ?() -> Bool, beforeExternalEffectForTest: ?() -> Unit): Bool {
+    let allowedBefore = match (effectAllowed) {
+        case Some(guard) => guard()
+        case None => true
+    }
+    if (!allowedBefore) { return false }
+    beforeExternalEffectForTest?()
+    match (effectAllowed) {
+        case Some(guard) => guard()
+        case None => true
+    }
 }
 
 private func recordWebhookQueueTransition(action: String, deliveryId: String, result: WebhookQueueResult): Bool {

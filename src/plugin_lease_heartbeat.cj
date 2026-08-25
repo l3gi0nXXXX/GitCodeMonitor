@@ -4,7 +4,26 @@ import std.sync.*
 import std.time.*
 
 public func gcmPluginLeaseHeartbeatOnce(leasePath: String, lease: GcmPluginLease, nowMs: Int64): GcmPluginLeaseIoResult {
-    writeGcmPluginLease(leasePath, lease.withHeartbeat(nowMs))
+    let written = writeGcmPluginLeaseHeartbeatIfIdentityMatches(leasePath, lease, nowMs)
+    if (!written.ok && written.status == "lease_missing") {
+        GcmPluginLeaseIoResult(false, "lease_write_failed", lease: lease)
+    } else {
+        written
+    }
+}
+
+public class GcmPluginLeaseHeartbeatStopResult {
+    public let ok: Bool
+    public let status: String
+    public let workerSettled: Bool
+    public let durationMs: Int64
+
+    public init(ok: Bool, status: String, workerSettled: Bool, durationMs!: Int64 = 0) {
+        this.ok = ok
+        this.status = status.trimAscii()
+        this.workerSettled = workerSettled
+        this.durationMs = durationMs
+    }
 }
 
 public class GcmPluginLeaseHeartbeatSnapshot {
@@ -23,17 +42,30 @@ public class GcmPluginLeaseHeartbeatRuntime {
     private let leasePath: String
     private let baseLease: GcmPluginLease
     private let intervalMs: Int64
+    private let beforeWriteForTest: ?() -> Unit
     private let stopRequested = AtomicBool(false)
     private let lock = Mutex()
+    private let settledCondition: Condition
     private var worker: Option<Future<Unit>> = None
+    private var workerGeneration: Int64 = 0
+    private var workerSettled: Bool = true
     private var status: String = "not_started"
     private var lastWriteStatus: String = "not_started"
     private var failureCount: Int64 = 0
 
-    public init(leasePath: String, lease: GcmPluginLease, intervalMs!: Int64 = 5000) {
+    public init(
+        leasePath: String,
+        lease: GcmPluginLease,
+        intervalMs!: Int64 = 5000,
+        beforeWriteForTest!: ?() -> Unit = None<() -> Unit>
+    ) {
         this.leasePath = leasePath.trimAscii()
         this.baseLease = lease
         this.intervalMs = if (intervalMs <= 0) { 5000 } else { intervalMs }
+        this.beforeWriteForTest = beforeWriteForTest
+        synchronized(this.lock) {
+            this.settledCondition = this.lock.condition()
+        }
     }
 
     public func start(): Unit {
@@ -46,21 +78,61 @@ public class GcmPluginLeaseHeartbeatRuntime {
             }
             this.status = "running"
             this.stopRequested.store(false)
+            this.workerGeneration++
+            let generation = this.workerGeneration
+            this.workerSettled = false
             this.worker = spawn {
-                this.runLoop()
+                try {
+                    this.runLoop(generation)
+                } finally {
+                    this.finishWorker(generation)
+                }
             }
         }
     }
 
-    public func stop(): Unit {
+    public func stop(timeoutMs!: Int64 = 2000): GcmPluginLeaseHeartbeatStopResult {
+        let started = MonoTime.now()
+        let boundedTimeout = max(0, timeoutMs)
         this.stopRequested.store(true)
-        let existing = synchronized(this.lock) {
-            let current = this.worker
-            this.worker = None<Future<Unit>>
-            current
+        let current = synchronized(this.lock) {
+            if (this.worker.isNone() || this.workerSettled) {
+                this.worker = None<Future<Unit>>
+                if (this.status != "not_started") { this.status = "stopped" }
+                (None<Future<Unit>>, this.workerGeneration, true)
+            } else {
+                this.status = "stopping"
+                (this.worker, this.workerGeneration, false)
+            }
         }
-        existing?.cancel()
-        try { existing?.get() } catch (_: Exception) { () }
+        current[0]?.cancel()
+        let settled = if (current[2]) {
+            true
+        } else if (boundedTimeout <= 0) {
+            false
+        } else {
+            synchronized(this.lock) {
+                let _ = this.settledCondition.waitUntil(
+                    { => this.workerGeneration != current[1] || this.workerSettled },
+                    timeout: Duration.millisecond * boundedTimeout
+                )
+                this.workerGeneration != current[1] || this.workerSettled
+            }
+        }
+        synchronized(this.lock) {
+            if (settled && this.workerGeneration == current[1]) {
+                this.worker = None<Future<Unit>>
+                this.status = "stopped"
+            } else if (!settled) {
+                this.status = "cleanup_pending"
+            }
+        }
+        GcmPluginLeaseHeartbeatStopResult(
+            settled,
+            if (settled) { "stopped" } else { "heartbeat_stop_timeout" },
+            settled,
+            durationMs: (MonoTime.now() - started).toMilliseconds()
+        )
     }
 
     public func snapshot(): GcmPluginLeaseHeartbeatSnapshot {
@@ -70,6 +142,10 @@ public class GcmPluginLeaseHeartbeatRuntime {
     }
 
     public func tickOnce(nowMs: Int64): GcmPluginLeaseIoResult {
+        this.beforeWriteForTest?()
+        if (this.stopRequested.load()) {
+            return GcmPluginLeaseIoResult(false, "heartbeat_stopping", lease: this.baseLease)
+        }
         let written = gcmPluginLeaseHeartbeatOnce(this.leasePath, this.baseLease, nowMs)
         synchronized(this.lock) {
             this.lastWriteStatus = written.status
@@ -86,10 +162,22 @@ public class GcmPluginLeaseHeartbeatRuntime {
         written
     }
 
-    private func runLoop(): Unit {
+    public func leaseIdentity(): GcmPluginLease { this.baseLease }
+
+    private func runLoop(generation: Int64): Unit {
         while (!this.stopRequested.load() && !Thread.currentThread.hasPendingCancellation) {
             let _ = this.tickOnce(DateTime.now().toUnixTimeStamp().toMilliseconds())
             sleep(Duration.millisecond * this.intervalMs)
+        }
+    }
+
+    private func finishWorker(generation: Int64): Unit {
+        synchronized(this.lock) {
+            if (this.workerGeneration == generation) {
+                this.workerSettled = true
+                if (this.status == "running" || this.status == "stopping") { this.status = "stopped" }
+                this.settledCondition.notifyAll()
+            }
         }
     }
 }
