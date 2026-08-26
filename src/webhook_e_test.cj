@@ -1,6 +1,7 @@
 package gitcodemonitor
 
 import std.collection.ArrayList
+import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove}
 import std.net.*
 import std.sync.*
@@ -265,6 +266,162 @@ public class GitCodeWebhookETest {
             "\"object_attributes\":{\"iid\":71,\"action\":\"open\",\"title\":\"Fix parser\",\"description\":\"please review\",\"url\":\"https://gitcode.com/cangjie/compiler/pulls/71\"}," +
             "\"user\":{\"name\":\"alice\",\"username\":\"alice\"}" +
         "}"
+    }
+
+    private func s5LifecyclePayload(number: Int64, tag: String): String {
+        "{" +
+            "\"object_kind\":\"merge_request\"," +
+            "\"project\":{\"path_with_namespace\":\"cangjie/compiler\"}," +
+            "\"object_attributes\":{\"iid\":${number},\"action\":\"open\",\"title\":\"S5 中文🙂 ${tag}\",\"description\":\"cycle ${tag}\",\"url\":\"https://gitcode.com/cangjie/compiler/pulls/${number}\"}," +
+            "\"user\":{\"name\":\"alice\",\"username\":\"alice\"}" +
+        "}"
+    }
+
+    private func runS5LifecycleGeneration(
+        cycleDir: Path,
+        port: Int64,
+        round: Int64,
+        generation: String,
+        previousGeneration!: String = ""
+    ): Unit {
+        let config = enabledConfig(cycleDir.join("queue").toString())
+        config.statePath = cycleDir.join("state.json").toString()
+        config.webhook = WebhookReceiverConfig(
+            enabled: true,
+            bindHost: "127.0.0.1",
+            port: port,
+            publicBaseUrl: config.webhook.publicBaseUrl,
+            maxBodyBytes: config.webhook.maxBodyBytes,
+            queueDir: config.webhook.queueDir,
+            endpoints: config.webhook.endpoints,
+            processor: config.webhook.processor
+        )
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+        let state = runtime.store.load()
+        let sink = GcmMemoryLineSink()
+        let writer = GcmPluginStdioWriter(sink)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let processor = WebhookProcessorLoopRuntime(config, runtime, state, queue, idleSleepMs: 1)
+        let leasePath = cycleDir.join("lease.json").toString()
+        let sessionId = "s5-round-${round}-${generation}"
+        let pid = getProcessId()
+        let lease = GcmPluginLease(
+            GCM_SERVICE_PLUGIN_ID,
+            sessionId,
+            pid,
+            202,
+            "127.0.0.1",
+            port,
+            1000 + round,
+            1000 + round,
+            "running",
+            ""
+        )
+        let heartbeat = GcmPluginLeaseHeartbeatRuntime(leasePath, lease, intervalMs: 5)
+        let instance = GcmPluginRuntimeInstance(
+            runtime,
+            state,
+            Some<String>(leasePath),
+            Some<GcmPluginLeaseHeartbeatRuntime>(heartbeat),
+            processor,
+            listener
+        )
+        var shutdownCompleted = false
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            heartbeat.start()
+            processor.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
+            @Expect(listener.start().ok, true)
+            @Expect(gcmWebhookWaitUntil({ =>
+                try {
+                    CurlHttpSender().send(
+                        HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 300)
+                    ).statusCode == 200
+                } catch (_: Exception) {
+                    false
+                }
+            }), true)
+
+            for (_ in 0..4) {
+                let health = CurlHttpSender().send(
+                    HttpRequestSpec("GET", "http://127.0.0.1:${port}/healthz", timeoutMs: 500)
+                )
+                @Expect(health.statusCode, 200)
+                @Expect(health.body.trimAscii(), "ok")
+            }
+            for (item in 0..4) {
+                let number = 10000 + round * 16 + (if (generation == "a") { 0 } else { 8 }) + item
+                let tag = "${sessionId}-event-${item}"
+                let response = CurlHttpSender().send(HttpRequestSpec(
+                    "POST",
+                    "http://127.0.0.1:${port}/webhooks/gitcode/main",
+                    headers: [
+                        ("Content-Type", "application/json"),
+                        ("X-GitCode-Token", "token-secret"),
+                        ("X-GitCode-Event", "Merge Request Hook"),
+                        ("X-GitCode-Delivery", tag)
+                    ],
+                    body: this.s5LifecyclePayload(number, tag),
+                    timeoutMs: 500
+                ))
+                @Expect(response.statusCode, 202)
+            }
+            @Expect(gcmWebhookWaitUntil({ => sink.lines.size == 4 }, timeoutMs: 2000), true)
+            @Expect(sink.lines.size, 4)
+            for (item in 0..4) {
+                let number = 10000 + round * 16 + (if (generation == "a") { 0 } else { 8 }) + item
+                @Expect(state.hasSeen("gitcode:cangjie/compiler:pr:${number}"), true)
+            }
+            for (line in sink.lines) {
+                let decoded = decodeServiceFrame(line)
+                @Expect(decoded.ok, true)
+                @Expect(decoded.frame.frameType, "event")
+                @Expect(decoded.frame.capabilityId, "gitcode.event.accepted")
+                @Expect(decoded.frame.payload.contains(sessionId), true)
+                @Expect(decoded.frame.payload.contains("中文🙂"), true)
+                @Expect(line.contains("token-secret"), false)
+                @Expect(line.contains(cycleDir.toString()), false)
+                if (!previousGeneration.isEmpty()) {
+                    @Expect(decoded.frame.payload.contains(previousGeneration), false)
+                }
+            }
+            let runningLease = readGcmPluginLease(leasePath)
+            @Expect(runningLease.ok, true)
+            @Expect(runningLease.lease.sessionId, sessionId)
+            @Expect(runningLease.lease.pid, pid)
+            @Expect(runningLease.lease.port, port)
+            @Expect(runningLease.lease.state, "running")
+
+            let stopped = shutdownGcmPluginRuntime(
+                instance,
+                reason: "s5_cycle_${round}_${generation}",
+                timeoutMs: 2000
+            )
+            @Expect(stopped.ok, true)
+            @Expect(stopped.status, "stopped")
+            @Expect(stopped.portReleased, true)
+            shutdownCompleted = true
+            let stoppedLease = readGcmPluginLease(leasePath)
+            @Expect(stoppedLease.ok, true)
+            @Expect(stoppedLease.lease.sessionId, sessionId)
+            @Expect(stoppedLease.lease.pid, pid)
+            @Expect(stoppedLease.lease.port, port)
+            @Expect(stoppedLease.lease.state, "stopped")
+            @Expect(listener.snapshot().activeRequestCount, 0)
+            @Expect(gcmWebhookCanBindPort(port), true)
+        } finally {
+            if (!shutdownCompleted) {
+                let _ = shutdownGcmPluginRuntime(
+                    instance,
+                    reason: "s5_cycle_finally_${round}_${generation}",
+                    timeoutMs: 2000
+                )
+            }
+            let _ = heartbeat.stop(timeoutMs: 500)
+            let _ = processor.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
+        }
     }
 
     private func mrMergePayload(action!: String = "merge", state!: String = "merged", repo!: String = "Cangjie/cangjie_tools", prNumber!: String = "9", includeMergeSha!: Bool = true, includeChangedFiles!: Bool = true): String {
@@ -1772,6 +1929,38 @@ public class GitCodeWebhookETest {
                 case None => ()
             }
             try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s5B1ThirtyTwoStartStopRestartCyclesReleasePortAndLease(): Unit {
+        let root = tempDir("gcm-s5-b1-32-cycles")
+        try {
+            for (round in 0..32) {
+                let cycleDir = root.join("round-${round}")
+                Directory.create(cycleDir, recursive: true)
+                let port = gcmWebhookTemporaryPort()
+                @Expect(port > 0, true)
+                @Expect(port != 18080, true)
+                this.runS5LifecycleGeneration(cycleDir, port, round, "a")
+                @Expect(gcmWebhookCanBindPort(port), true)
+                this.runS5LifecycleGeneration(
+                    cycleDir,
+                    port,
+                    round,
+                    "b",
+                    previousGeneration: "s5-round-${round}-a"
+                )
+                @Expect(gcmWebhookCanBindPort(port), true)
+                let finalLease = readGcmPluginLease(cycleDir.join("lease.json").toString())
+                @Expect(finalLease.ok, true)
+                @Expect(finalLease.lease.sessionId, "s5-round-${round}-b")
+                @Expect(finalLease.lease.pid, getProcessId())
+                @Expect(finalLease.lease.port, port)
+                @Expect(finalLease.lease.state, "stopped")
+            }
+        } finally {
+            try { remove(root, recursive: true) } catch (_: Exception) { () }
         }
     }
 
