@@ -72,22 +72,24 @@ public class WebhookQueue {
     }
 
     public func claim(nowMs: Int64, maxItems: Int64): Array<GitCodeWebhookDelivery> {
-        let out = ArrayList<GitCodeWebhookDelivery>()
-        if (maxItems <= 0) { return out.toArray() }
-        ensureDirs()
-        try {
-            for (entry in Directory.readFrom(Path(queueDir).join("pending"))) {
-                if (out.size >= maxItems) { break }
-                if (!entry.isRegular() || !entry.name.endsWith(".json")) { continue }
-                let delivery = webhookDeliveryFromJson(String.fromUtf8(File.readFrom(entry.path)))
-                if (delivery.nextAttemptAtMs > nowMs) { continue }
-                let processing = delivery.withStatus("processing")
-                File.writeTo(Path(statusPath("processing", delivery.deliveryId)), webhookDeliveryToJson(processing).toJsonString().toArray())
-                try { remove(entry.path) } catch (_: Exception) { () }
-                out.add(processing)
-            }
-        } catch (_: Exception) { () }
-        out.toArray()
+        synchronized(this.enqueueLock) {
+            let out = ArrayList<GitCodeWebhookDelivery>()
+            if (maxItems <= 0) { return out.toArray() }
+            ensureDirs()
+            try {
+                for (entry in Directory.readFrom(Path(queueDir).join("pending"))) {
+                    if (out.size >= maxItems) { break }
+                    if (!entry.isRegular() || !entry.name.endsWith(".json")) { continue }
+                    let delivery = webhookDeliveryFromJson(String.fromUtf8(File.readFrom(entry.path)))
+                    if (delivery.nextAttemptAtMs > nowMs) { continue }
+                    let processing = delivery.withStatus("processing")
+                    File.writeTo(Path(statusPath("processing", delivery.deliveryId)), webhookDeliveryToJson(processing).toJsonString().toArray())
+                    try { remove(entry.path) } catch (_: Exception) { () }
+                    out.add(processing)
+                }
+            } catch (_: Exception) { () }
+            out.toArray()
+        }
     }
 
     public func markProcessed(deliveryId: String, eventId: String): WebhookQueueResult {
