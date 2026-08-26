@@ -14,7 +14,9 @@ const readyPath = process.env.GCM_S5_READY_PATH ?? "";
 const stopSeenPath = process.env.GCM_S5_STOP_SEEN_PATH ?? "";
 const childEnvironment = { ...process.env };
 const childDyldLibraryPath = childEnvironment.GCM_S5_CHILD_DYLD_LIBRARY_PATH ?? "";
+const emitInvalidUtf8 = childEnvironment.GCM_S5_INVALID_UTF8_STDOUT === "1";
 delete childEnvironment.GCM_S5_CHILD_DYLD_LIBRARY_PATH;
+delete childEnvironment.GCM_S5_INVALID_UTF8_STDOUT;
 if (childDyldLibraryPath.length > 0) {
   childEnvironment.DYLD_LIBRARY_PATH = childDyldLibraryPath;
 }
@@ -107,6 +109,10 @@ function publishReady() {
         pgid: wrapperPgid,
       })}\n`,
     );
+    if (emitInvalidUtf8) {
+      process.stdout.write(Buffer.from([0xff, 0xfe, 0x0a]));
+      diagnostic("invalid_utf8_emitted");
+    }
   } catch {
     fail("ready_marker_failed");
   }

@@ -210,14 +210,19 @@ public class GcmStdoutLineSink <: GcmPluginLineSink {
 
 public class GcmMemoryLineSink <: GcmPluginLineSink {
     public let lines = ArrayList<String>()
+    private let lock = Mutex()
 
     public init() {}
 
     public func writeln(line: String): Unit {
-        lines.add(line)
+        synchronized(this.lock) { lines.add(line) }
     }
 
     public func flush(): Unit {}
+
+    public func snapshot(): Array<String> {
+        synchronized(this.lock) { lines.toArray() }
+    }
 }
 
 public class GcmPluginStdioWriter {

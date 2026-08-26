@@ -1,6 +1,6 @@
 package gitcodemonitor
 
-import std.collection.ArrayList
+import std.collection.{ArrayList, HashMap}
 import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove}
 import std.net.*
@@ -29,6 +29,39 @@ private class GcmWebhookShutdownLatch {
     }
     public func hasEntered(): Bool { this.entered.load() }
     public func release(): Unit { this.released.store(true) }
+}
+
+private class GcmWebhookRaceBarrier {
+    private let lock = Mutex()
+    private let condition: Condition
+    private let expected: Int64
+    private var arrived: Int64 = 0
+    private var released: Bool = false
+
+    public init(expected: Int64) {
+        this.expected = expected
+        synchronized(this.lock) { this.condition = this.lock.condition() }
+    }
+
+    public func await(): Unit {
+        synchronized(this.lock) {
+            this.arrived++
+            if (this.arrived == this.expected) {
+                this.released = true
+                this.condition.notifyAll()
+            } else {
+                let _ = this.condition.waitUntil({=> this.released}, timeout: Duration.second * 2)
+            }
+            if (!this.released) { throw Exception("queue race barrier timeout") }
+        }
+    }
+
+    public func release(): Unit {
+        synchronized(this.lock) {
+            this.released = true
+            this.condition.notifyAll()
+        }
+    }
 }
 
 private class GcmWebhookCountingGate {
@@ -367,13 +400,14 @@ public class GitCodeWebhookETest {
                 ))
                 @Expect(response.statusCode, 202)
             }
-            @Expect(gcmWebhookWaitUntil({ => sink.lines.size == 4 }, timeoutMs: 2000), true)
-            @Expect(sink.lines.size, 4)
+            @Expect(gcmWebhookWaitUntil({ => sink.snapshot().size == 4 }, timeoutMs: 2000), true)
+            let emittedLines = sink.snapshot()
+            @Expect(emittedLines.size, 4)
             for (item in 0..4) {
                 let number = 10000 + round * 16 + (if (generation == "a") { 0 } else { 8 }) + item
                 @Expect(state.hasSeen("gitcode:cangjie/compiler:pr:${number}"), true)
             }
-            for (line in sink.lines) {
+            for (line in emittedLines) {
                 let decoded = decodeServiceFrame(line)
                 @Expect(decoded.ok, true)
                 @Expect(decoded.frame.frameType, "event")
@@ -691,6 +725,95 @@ public class GitCodeWebhookETest {
         @Expect(cancelWebhookDelivery(queue, pending[0].deliveryId).status, "cancelled")
         @Expect(queue.countByStatus("cancelled"), 1)
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func s5N1ConcurrentEnqueueAndClaimAreExactlyOnce(): Unit {
+        let dir = tempDir("gcm-s5-queue-enqueue-claim")
+        let queue = WebhookQueue(dir.join("queue").toString())
+        let barrier = GcmWebhookRaceBarrier(33)
+        let producers = ArrayList<Future<WebhookQueueResult>>()
+        var claimer = None<Future<Array<String>>>
+        var completed = false
+        try {
+            for (item in 0..32) {
+                producers.add(spawn {
+                    barrier.await()
+                    queue.enqueue(
+                        GitCodeWebhookDelivery(
+                            "s5-race-${item}",
+                            "main",
+                            "Merge Request Hook",
+                            1000 + item,
+                            "payload-${item}",
+                            "",
+                            "pending",
+                            0,
+                            "",
+                            0,
+                            "ip-hash"
+                        ),
+                        "{\"tag\":\"s5-race-${item}-中文🙂\"}".toArray()
+                    )
+                })
+            }
+            claimer = Some(spawn {
+                barrier.await()
+                let claimedIds = ArrayList<String>()
+                let deadline = MonoTime.now() + Duration.second * 3
+                while (claimedIds.size < 32 && MonoTime.now() < deadline) {
+                    let claimed = queue.claim(DateTime.now().toUnixTimeStamp().toMilliseconds(), 32)
+                    for (delivery in claimed) {
+                        let transitioned = queue.markProcessed(delivery.deliveryId, "event-${delivery.deliveryId}")
+                        if (!transitioned.ok) { throw Exception("queue mark processed failed") }
+                        claimedIds.add(delivery.deliveryId)
+                    }
+                    if (claimed.size == 0) { sleep(Duration.millisecond) }
+                }
+                if (claimedIds.size != 32) { throw Exception("queue claim deadline exceeded") }
+                claimedIds.toArray()
+            })
+
+            for (producer in producers) {
+                let result = producer.get(Duration.second * 4)
+                @Expect(result.ok, true)
+                @Expect(result.status, "enqueued")
+            }
+            let claimedIds = match (claimer) {
+                case Some(value) => value.get(Duration.second * 4)
+                case None => throw Exception("queue claimer was not started")
+            }
+            let counts = HashMap<String, Int64>()
+            for (deliveryId in claimedIds) {
+                let previous = match (counts.get(deliveryId)) {
+                    case Some(value) => value
+                    case None => 0
+                }
+                counts[deliveryId] = previous + 1
+            }
+            @Expect(counts.size, 32)
+            for (item in 0..32) {
+                let deliveryId = "s5-race-${item}"
+                @Expect(counts.get(deliveryId) ?? 0, 1)
+                @Expect(queue.findStatus(deliveryId), "processed")
+            }
+            @Expect(queue.countByStatus("pending"), 0)
+            @Expect(queue.countByStatus("processing"), 0)
+            @Expect(queue.countByStatus("processed"), 32)
+            completed = true
+        } finally {
+            barrier.release()
+            if (!completed) {
+                for (producer in producers) {
+                    try { let _ = producer.get(Duration.second * 4) } catch (_: Exception) { () }
+                }
+                match (claimer) {
+                    case Some(value) => try { let _ = value.get(Duration.second * 4) } catch (_: Exception) { () }
+                    case None => ()
+                }
+            }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
     }
 
     @TestCase
