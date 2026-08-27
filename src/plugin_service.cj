@@ -313,6 +313,78 @@ public class ServiceFrame {
     }
 }
 
+public class GcmEventAck {
+    public let protocolVersion: String
+    public let deliveryId: String
+    public let eventId: String
+    public let attemptToken: String
+    public let phase: String
+    public let status: String
+
+    public init(protocolVersion: String, deliveryId: String, eventId: String, attemptToken: String, phase: String, status: String) {
+        this.protocolVersion = protocolVersion
+        this.deliveryId = deliveryId
+        this.eventId = eventId
+        this.attemptToken = attemptToken
+        this.phase = phase
+        this.status = status
+    }
+}
+
+public class GcmEventAckDecodeResult {
+    public let ok: Bool
+    public let status: String
+    public let ack: GcmEventAck
+
+    public init(ok: Bool, status: String, ack!: GcmEventAck = GcmEventAck("", "", "", "", "", "")) {
+        this.ok = ok
+        this.status = status
+        this.ack = ack
+    }
+}
+
+public func encodeGcmEventAckPayload(ack: GcmEventAck): String {
+    let root = JsonObject()
+    root.put("protocolVersion", JsonString(ack.protocolVersion))
+    root.put("deliveryId", JsonString(ack.deliveryId))
+    root.put("eventId", JsonString(ack.eventId))
+    root.put("attemptToken", JsonString(ack.attemptToken))
+    root.put("phase", JsonString(ack.phase))
+    root.put("status", JsonString(ack.status))
+    root.toJsonString()
+}
+
+public func parseGcmEventAckPayload(payload: String): GcmEventAckDecodeResult {
+    let root = try { JsonValue.fromStr(payload).asObject() } catch (_: Exception) {
+        return GcmEventAckDecodeResult(false, "ack_invalid_json")
+    }
+    let protocolVersion = readJsonString(root, "protocolVersion")
+    let deliveryId = readJsonString(root, "deliveryId")
+    let eventId = readJsonString(root, "eventId")
+    let attemptToken = readJsonString(root, "attemptToken")
+    let phase = readJsonString(root, "phase")
+    let status = readJsonString(root, "status")
+    if (protocolVersion.isEmpty() || deliveryId.isEmpty() || eventId.isEmpty() || attemptToken.isEmpty() || phase.isEmpty() || status.isEmpty()) {
+        return GcmEventAckDecodeResult(false, "ack_missing_field")
+    }
+    if (protocolVersion.size > 32 || phase.size > 32 || status.size > 32 || deliveryId.size > 4096 || eventId.size > 4096 || attemptToken.size > 4096) {
+        return GcmEventAckDecodeResult(false, "ack_field_too_large")
+    }
+    if (protocolVersion != GCM_SERVICE_PROTOCOL_VERSION) {
+        return GcmEventAckDecodeResult(false, "ack_protocol_mismatch")
+    }
+    if (phase != "admission" && phase != "completion") {
+        return GcmEventAckDecodeResult(false, "ack_unknown_phase")
+    }
+    let validStatus = if (phase == "admission") {
+        status == "accepted" || status == "queue_full" || status == "cancelled" || status == "retry"
+    } else {
+        status == "completed"
+    }
+    if (!validStatus) { return GcmEventAckDecodeResult(false, "ack_unknown_status") }
+    GcmEventAckDecodeResult(true, "ok", ack: GcmEventAck(protocolVersion, deliveryId, eventId, attemptToken, phase, status))
+}
+
 public class ServiceFrameDecodeResult {
     public let ok: Bool
     public let frame: ServiceFrame

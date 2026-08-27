@@ -4,7 +4,7 @@ import std.collection.*
 import std.convert.Parsable
 import std.sync.*
 import std.time.*
-import stdx.encoding.json.{JsonObject, JsonValue}
+import stdx.encoding.json.{JsonObject, JsonString, JsonValue}
 
 public let GCM_SCAN_STATUS_ACCEPTED = "accepted"
 public let GCM_SCAN_STATUS_RUNNING = "running"
@@ -573,15 +573,24 @@ func emitGcmAcceptedScanEvent(jobId: String, event: GitCodeEvent, writer: GcmPlu
     writer.writeFrame(gcmAcceptedScanEventFrame(jobId, event, discussionContext: discussionContext, maintainerContext: maintainerContext))
 }
 
-func gcmAcceptedScanEventFrame(jobId: String, event: GitCodeEvent, discussionContext!: ?GitCodeDiscussionContext = None<GitCodeDiscussionContext>, maintainerContext!: ?GcmMaintainerContext = None<GcmMaintainerContext>): ServiceFrame {
+func gcmAcceptedScanEventFrame(jobId: String, event: GitCodeEvent, discussionContext!: ?GitCodeDiscussionContext = None<GitCodeDiscussionContext>, maintainerContext!: ?GcmMaintainerContext = None<GcmMaintainerContext>, deliveryId!: String = "", attemptToken!: String = ""): ServiceFrame {
+    let payload = gcmAcceptedScanEventPayload(jobId, event, discussionContext: discussionContext, maintainerContext: maintainerContext)
+    let hostPayload = if (deliveryId.isEmpty()) {
+        payload
+    } else {
+        let root = JsonValue.fromStr(payload).asObject()
+        root.put("deliveryId", JsonString(deliveryId))
+        root.put("attemptToken", JsonString(attemptToken))
+        root.toJsonString()
+    }
     ServiceFrame(
         "event",
-        "accepted-${jobId}-${hashRawPayload(event.id)}",
+        if (attemptToken.isEmpty()) { "accepted-${jobId}-${hashRawPayload(event.id)}" } else { attemptToken },
         GCM_SERVICE_PLUGIN_ID,
         method: "emitCapabilityEvent",
         capabilityId: "gitcode.event.accepted",
-        correlationId: "corr-${jobId}",
-        payload: gcmAcceptedScanEventPayload(jobId, event, discussionContext: discussionContext, maintainerContext: maintainerContext)
+        correlationId: if (attemptToken.isEmpty()) { "corr-${jobId}" } else { attemptToken },
+        payload: hostPayload
     )
 }
 

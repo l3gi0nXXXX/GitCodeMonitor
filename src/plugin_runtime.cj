@@ -512,11 +512,14 @@ private func gcmPluginStdinPath(): String {
     getVariable("METIS_SERVICE_PLUGIN_STDIN_PATH") ?? "/dev/stdin"
 }
 
-private func readGcmPluginStdioLine(reader: StringReader<File>): Option<String> {
+private func readGcmPluginStdioLine(reader: StringReader<File>): (String, String) {
     try {
-        reader.readln()
+        match (reader.readln()) {
+            case Some(line) => ("ok", line)
+            case None => ("eof", "")
+        }
     } catch (_: Exception) {
-        None<String>
+        ("invalid_response_encoding", "")
     }
 }
 
@@ -1056,6 +1059,11 @@ public func gcmPluginMain(args: Array<String>): Int64 {
     let state = runtime.store.load()
     let jobs = GcmScanJobStore(maxConcurrent: 1)
     let queue = WebhookQueue(loaded.config.webhook.queueDir)
+    let recovered = queue.recoverAwaitingHost()
+    if (!recovered.ok) {
+        writer.writeFrame(ServiceFrame("response", "initialize", GCM_SERVICE_PLUGIN_ID, method: "initialize", payload: "{\"ok\":false,\"status\":\"${jsonEscape(recovered.status)}\"}"))
+        return 2
+    }
     let listener = WebhookHttpServerRuntime(loaded.config, queue)
     let _ = listener.start()
     let processorLoop = WebhookProcessorLoopRuntime(loaded.config, runtime, state, queue, pluginStdioMode: true)
@@ -1100,30 +1108,35 @@ public func gcmPluginMain(args: Array<String>): Int64 {
     }) {
         let stdin = StringReader<File>(stdinFile)
         while (true) {
-            match (readGcmPluginStdioLine(stdin)) {
-                case Some(raw) =>
-                    let handled = handleGcmPluginInputLineWithJobs(
-                        raw,
-                        loaded.config,
-                        runtime,
-                        state,
-                        jobs,
-                        listenerSnapshot: Some<WebhookHttpServerSnapshot>(listener.snapshot()),
-                        processorSnapshot: Some<WebhookProcessorLoopSnapshot>(processorLoop.snapshot())
-                    )
-                    if (!handled.frame.frameType.isEmpty()) {
-                        writer.writeFrame(handled.frame)
-                    }
-                    if (!handled.asyncJobId.isEmpty()) {
-                        startGcmScanJobWorker(handled.asyncJobId, loaded.config, runtime, state, jobs, writer)
-                    }
-                    if (handled.shouldStop) {
-                        shutdownGcmPluginRuntime(pluginRuntime, reason: "stop_request")
-                        return 0
-                    }
-                case None =>
-                    shutdownGcmPluginRuntime(pluginRuntime, reason: "stdin_eof")
-                    return 0
+            let input = readGcmPluginStdioLine(stdin)
+            if (input[0] == "invalid_response_encoding") {
+                appendGcmRuntimeDiagnostic("plugin_stdin_invalid_response_encoding")
+                shutdownGcmPluginRuntime(pluginRuntime, reason: "stdin_invalid_response_encoding")
+                return 2
+            }
+            if (input[0] == "eof") {
+                shutdownGcmPluginRuntime(pluginRuntime, reason: "stdin_eof")
+                return 0
+            }
+            let handled = handleGcmPluginInputLineWithJobs(
+                input[1],
+                loaded.config,
+                runtime,
+                state,
+                jobs,
+                webhookQueue: Some<WebhookQueue>(queue),
+                listenerSnapshot: Some<WebhookHttpServerSnapshot>(listener.snapshot()),
+                processorSnapshot: Some<WebhookProcessorLoopSnapshot>(processorLoop.snapshot())
+            )
+            if (!handled.frame.frameType.isEmpty()) {
+                writer.writeFrame(handled.frame)
+            }
+            if (!handled.asyncJobId.isEmpty()) {
+                startGcmScanJobWorker(handled.asyncJobId, loaded.config, runtime, state, jobs, writer)
+            }
+            if (handled.shouldStop) {
+                shutdownGcmPluginRuntime(pluginRuntime, reason: "stop_request")
+                return 0
             }
         }
     } catch (e: Exception) {
@@ -1323,6 +1336,7 @@ public func handleGcmPluginInputLineWithJobs(
     runtime: RuntimeContainer,
     state: MonitorState,
     jobs: GcmScanJobStore,
+    webhookQueue!: ?WebhookQueue = None<WebhookQueue>,
     listenerSnapshot!: ?WebhookHttpServerSnapshot = None<WebhookHttpServerSnapshot>,
     processorSnapshot!: ?WebhookProcessorLoopSnapshot = None<WebhookProcessorLoopSnapshot>
 ): GcmPluginFrameHandleResult {
@@ -1331,6 +1345,9 @@ public func handleGcmPluginInputLineWithJobs(
         return GcmPluginFrameHandleResult(false, frame: gcmPluginErrorFrame("decode-error", "", decoded.errorKind, decoded.diagnostic))
     }
     let frame = decoded.frame
+    if (frame.frameType == "response" && frame.method == "emitCapabilityEvent") {
+        return handleGcmEventAck(frame, webhookQueue)
+    }
     if (frame.serviceId != GCM_SERVICE_PLUGIN_ID) {
         return GcmPluginFrameHandleResult(false, frame: gcmPluginResponseFrame(frame, false, "service_mismatch", "{\"ok\":false,\"status\":\"service_mismatch\"}"))
     }
@@ -1460,6 +1477,40 @@ public func handleGcmPluginInputLineWithJobs(
         case _ =>
             GcmPluginFrameHandleResult(false, frame: gcmPluginResponseFrame(frame, false, "capability_unsupported", "{\"ok\":false,\"status\":\"capability_unsupported\",\"capabilityId\":\"${jsonEscape(frame.capabilityId)}\"}"))
     }
+}
+
+private func handleGcmEventAck(frame: ServiceFrame, webhookQueue: ?WebhookQueue): GcmPluginFrameHandleResult {
+    if (frame.serviceId != GCM_SERVICE_PLUGIN_ID || frame.capabilityId != "gitcode.event.accepted") {
+        appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=ack_identity_mismatch")
+        return GcmPluginFrameHandleResult(false)
+    }
+    let parsed = parseGcmEventAckPayload(frame.payload)
+    if (!parsed.ok) {
+        appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=${parsed.status}")
+        return GcmPluginFrameHandleResult(false)
+    }
+    let ack = parsed.ack
+    if (frame.correlationId != ack.attemptToken) {
+        appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=ack_identity_mismatch")
+        return GcmPluginFrameHandleResult(false)
+    }
+    let queue = match (webhookQueue) {
+        case Some(value) => value
+        case None =>
+            appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=ack_queue_unavailable")
+            return GcmPluginFrameHandleResult(false)
+    }
+    let transition = if (ack.phase == "admission" && ack.status == "accepted") {
+        queue.markHostAdmitted(ack.deliveryId, ack.eventId, ack.attemptToken)
+    } else if (ack.phase == "admission") {
+        queue.markHostRetry(ack.deliveryId, ack.eventId, ack.attemptToken, "host_${ack.status}", DateTime.now().toUnixTimeStamp().toMilliseconds() + 1000)
+    } else {
+        queue.markHostCompleted(ack.deliveryId, ack.eventId, ack.attemptToken)
+    }
+    if (!transition.ok) {
+        appendGcmRuntimeDiagnostic("event_ack_ignored", detail: "status=${transition.status}")
+    }
+    GcmPluginFrameHandleResult(transition.ok)
 }
 
 public func handleGcmPluginInputLinesForTest(lines: Array<String>, config: MonitorConfig, runtime: RuntimeContainer, state: MonitorState): Array<String> {

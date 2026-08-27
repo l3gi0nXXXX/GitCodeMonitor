@@ -15,6 +15,12 @@ public class GitCodeWebhookDelivery {
     public let nextAttemptAtMs: Int64
     public let sourceIpHash: String
     public let processedEventId: String
+    public let hostFramePath: String
+    public let hostEventId: String
+    public let admissionAttempt: Int64
+    public let admissionToken: String
+    public let admissionState: String
+    public let admittedSessionId: String
 
     public init(
         deliveryId: String,
@@ -28,7 +34,13 @@ public class GitCodeWebhookDelivery {
         lastError: String,
         nextAttemptAtMs: Int64,
         sourceIpHash: String,
-        processedEventId!: String = ""
+        processedEventId!: String = "",
+        hostFramePath!: String = "",
+        hostEventId!: String = "",
+        admissionAttempt!: Int64 = 0,
+        admissionToken!: String = "",
+        admissionState!: String = "",
+        admittedSessionId!: String = ""
     ) {
         this.deliveryId = deliveryId
         this.endpointId = endpointId
@@ -42,10 +54,16 @@ public class GitCodeWebhookDelivery {
         this.nextAttemptAtMs = nextAttemptAtMs
         this.sourceIpHash = sourceIpHash
         this.processedEventId = processedEventId
+        this.hostFramePath = hostFramePath
+        this.hostEventId = hostEventId
+        this.admissionAttempt = admissionAttempt
+        this.admissionToken = admissionToken
+        this.admissionState = admissionState
+        this.admittedSessionId = admittedSessionId
     }
 
-    public func withStatus(status: String, attempts!: Int64 = this.attempts, lastError!: String = this.lastError, nextAttemptAtMs!: Int64 = this.nextAttemptAtMs, processedEventId!: String = this.processedEventId): GitCodeWebhookDelivery {
-        GitCodeWebhookDelivery(deliveryId, endpointId, eventName, receivedAtMs, bodyHash, payloadPath, status, attempts, lastError, nextAttemptAtMs, sourceIpHash, processedEventId: processedEventId)
+    public func withStatus(status: String, attempts!: Int64 = this.attempts, lastError!: String = this.lastError, nextAttemptAtMs!: Int64 = this.nextAttemptAtMs, processedEventId!: String = this.processedEventId, hostFramePath!: String = this.hostFramePath, hostEventId!: String = this.hostEventId, admissionAttempt!: Int64 = this.admissionAttempt, admissionToken!: String = this.admissionToken, admissionState!: String = this.admissionState, admittedSessionId!: String = this.admittedSessionId): GitCodeWebhookDelivery {
+        GitCodeWebhookDelivery(deliveryId, endpointId, eventName, receivedAtMs, bodyHash, payloadPath, status, attempts, lastError, nextAttemptAtMs, sourceIpHash, processedEventId: processedEventId, hostFramePath: hostFramePath, hostEventId: hostEventId, admissionAttempt: admissionAttempt, admissionToken: admissionToken, admissionState: admissionState, admittedSessionId: admittedSessionId)
     }
 }
 
@@ -63,6 +81,12 @@ public func webhookDeliveryToJson(delivery: GitCodeWebhookDelivery): JsonObject 
     obj.put("nextAttemptAtMs", JsonInt(delivery.nextAttemptAtMs))
     obj.put("sourceIpHash", JsonString(delivery.sourceIpHash))
     obj.put("processedEventId", JsonString(delivery.processedEventId))
+    obj.put("hostFramePath", JsonString(delivery.hostFramePath))
+    obj.put("hostEventId", JsonString(delivery.hostEventId))
+    obj.put("admissionAttempt", JsonInt(delivery.admissionAttempt))
+    obj.put("admissionToken", JsonString(delivery.admissionToken))
+    obj.put("admissionState", JsonString(delivery.admissionState))
+    obj.put("admittedSessionId", JsonString(delivery.admittedSessionId))
     obj
 }
 
@@ -80,7 +104,13 @@ public func webhookDeliveryFromJson(text: String): GitCodeWebhookDelivery {
         readJsonString(obj, "lastError"),
         readJsonInt(obj, "nextAttemptAtMs"),
         readJsonString(obj, "sourceIpHash"),
-        processedEventId: readJsonString(obj, "processedEventId")
+        processedEventId: readJsonString(obj, "processedEventId"),
+        hostFramePath: readJsonString(obj, "hostFramePath"),
+        hostEventId: readJsonString(obj, "hostEventId"),
+        admissionAttempt: readJsonInt(obj, "admissionAttempt"),
+        admissionToken: readJsonString(obj, "admissionToken"),
+        admissionState: readJsonString(obj, "admissionState"),
+        admittedSessionId: readJsonString(obj, "admittedSessionId")
     )
 }
 

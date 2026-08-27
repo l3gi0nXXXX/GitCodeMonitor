@@ -1089,6 +1089,40 @@ public class GitCodeMonitorPluginRuntimeTest {
     }
 
     @TestCase
+    public func s1aN1InvalidUtf8StdinFailsClosedWithoutProtocolNoise(): Unit {
+        let dir = tempRuntimeDir("gcm-s1a-invalid-utf8")
+        let configPath = dir.join("config.json").toString()
+        let stdinPath = dir.join("stdin.bin").toString()
+        writeConfig(
+            configPath,
+            text: "{" +
+                "\"monitor\":{\"statePath\":\"${dir.join("state.json").toString()}\"}," +
+                "\"gitcode\":{\"baseUrl\":\"https://api.gitcode.invalid/api/v5\",\"token\":\"fake-s1a-token\",\"webhook\":{\"enabled\":false,\"queueDir\":\"${dir.join("queue").toString()}\",\"processor\":{\"enabled\":false}}}}"
+        )
+        File.writeTo(Path(stdinPath), [0xff])
+        let sink = GcmMemoryLineSink()
+        @Expect(gcmPluginMainForTest(
+            ["--config", configPath],
+            stdinPath,
+            sink,
+            disableLease: false,
+            leasePath: dir.join("lease.json").toString(),
+            sessionId: "session-s1a-invalid-utf8",
+            parentPid: 202
+        ), 2)
+        @Expect(sink.lines.size, 1)
+        @Expect(decodeServiceFrame(sink.lines[0]).ok, true)
+        @Expect(sink.lines[0].contains("fake-s1a-token"), false)
+        @Expect(sink.lines[0].contains("/Users/"), false)
+        let diagnostics = try { String.fromUtf8(File.readFrom(dir.join("listener-diagnostics.log"))) } catch (_: Exception) { "" }
+        @Expect(diagnostics.contains("plugin_stdin_invalid_response_encoding"), true)
+        @Expect(diagnostics.contains("stdin_invalid_response_encoding"), true)
+        @Expect(diagnostics.contains("fake-s1a-token"), false)
+        @Expect(diagnostics.contains("/Users/"), false)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
     public func stdioProtocolFixturesDecodeValidFramesAndRejectNoiseLine(): Unit {
         let initLine = readFixture("test/fixtures/service_plugin/stdio_protocol/valid_initialize.jsonl")
         let scanLine = readFixture("test/fixtures/service_plugin/stdio_protocol/valid_scan_response.jsonl")
