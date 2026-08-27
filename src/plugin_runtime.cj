@@ -888,7 +888,7 @@ func shutdownGcmPluginRuntime(
         let processorResult = instance.processorLoop.stop(timeoutMs: deadline.remainingMs())
         appendGcmRuntimeDiagnostic("plugin_shutdown_processor_done", detail: "status=${processorResult.status} workerSettled=${processorResult.workerSettled}")
 
-        let cleanupReady = listenerResult.ok && heartbeatResult.workerSettled && processorResult.workerSettled
+        let cleanupReady = listenerResult.ok && heartbeatResult.workerSettled && processorResult.ok && processorResult.workerSettled
         let stateRemaining = deadline.remainingMs()
         let stateResult = if (!cleanupReady) {
             (false, false, "cleanup_pending")

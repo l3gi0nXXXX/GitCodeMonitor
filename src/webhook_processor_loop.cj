@@ -217,19 +217,30 @@ public class WebhookProcessorLoopRuntime {
             case Some(provider) => max(0, provider())
             case None => max(0, (MonoTime.now() - started).toMilliseconds())
         }
-        let settledWithinDeadline = settled && (current[2] || finishedElapsedMs <= boundedTimeout)
+        let recoveryBudgetMs = max(0, boundedTimeout - finishedElapsedMs)
+        let recoveryAllowed = settled && recoveryBudgetMs > 0
+        let recovered = if (recoveryAllowed) {
+            try {
+                this.queue.recoverAwaitingHost()
+            } catch (e: Exception) {
+                WebhookQueueResult(false, "queue_recovery_failed", diagnostic: redactServicePayload(e.message).rawHash)
+            }
+        } else {
+            WebhookQueueResult(false, "processor_stop_timeout")
+        }
+        let stoppedCleanly = recoveryAllowed && recovered.ok
         synchronized(this.lock) {
-            if (settledWithinDeadline && this.workerGeneration == current[1]) {
+            if (stoppedCleanly && this.workerGeneration == current[1]) {
                 this.worker = None<Future<Unit>>
                 this.processorStatus = "stopped"
-            } else if (!settledWithinDeadline) {
+            } else if (!stoppedCleanly) {
                 this.processorStatus = "cleanup_pending"
             }
         }
         WebhookProcessorLoopStopResult(
-            settledWithinDeadline,
-            if (settledWithinDeadline) { "stopped" } else { "processor_stop_timeout" },
-            settledWithinDeadline,
+            stoppedCleanly,
+            if (!recoveryAllowed) { "processor_stop_timeout" } else if (!recovered.ok) { "processor_queue_recovery_failed" } else { "stopped" },
+            settled,
             durationMs: (MonoTime.now() - started).toMilliseconds()
         )
     }

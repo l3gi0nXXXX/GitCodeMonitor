@@ -357,6 +357,34 @@ public class GitCodeWebhookETest {
         @Expect(queue.findStatus(deliveryId), "processed")
     }
 
+    private func queueAwaitingHostDelivery(
+        queue: WebhookQueue,
+        deliveryId: String,
+        eventId: String,
+        attemptToken: String,
+        receivedAtMs!: Int64 = 1000,
+        admitted!: Bool = false
+    ): Unit {
+        @Expect(queue.enqueue(
+            GitCodeWebhookDelivery(deliveryId, "main", "Merge Request Hook", receivedAtMs, "payload-${deliveryId}", "", "pending", 0, "", 0, "ip-hash"),
+            mrPayload().toArray()
+        ).ok, true)
+        let claimed = queue.claim(receivedAtMs, 1)
+        @Expect(claimed.size, 1)
+        @Expect(claimed[0].deliveryId, deliveryId)
+        let frame = ServiceFrame(
+            "event",
+            attemptToken,
+            GCM_SERVICE_PLUGIN_ID,
+            method: "emitCapabilityEvent",
+            capabilityId: "gitcode.event.accepted",
+            correlationId: attemptToken,
+            payload: "{\"deliveryId\":\"${deliveryId}\",\"eventId\":\"${eventId}\",\"attemptToken\":\"${attemptToken}\"}"
+        )
+        @Expect(queue.markAwaitingHost(deliveryId, eventId, attemptToken, encodeServiceFrame(frame)).ok, true)
+        if (admitted) { @Expect(queue.markHostAdmitted(deliveryId, eventId, attemptToken).ok, true) }
+    }
+
     private func mrPayload(): String {
         "{" +
             "\"object_kind\":\"merge_request\"," +
@@ -448,6 +476,7 @@ public class GitCodeWebhookETest {
                 @Expect(health.statusCode, 200)
                 @Expect(health.body.trimAscii(), "ok")
             }
+            let processedBaseline = queue.countByStatus("processed")
             for (item in 0..4) {
                 let number = 10000 + round * 16 + (if (generation == "a") { 0 } else { 8 }) + item
                 let tag = "${sessionId}-event-${item}"
@@ -484,6 +513,14 @@ public class GitCodeWebhookETest {
                 if (!previousGeneration.isEmpty()) {
                     @Expect(decoded.frame.payload.contains(previousGeneration), false)
                 }
+                this.completeAcceptedFrameThroughHostAck(config, runtime, state, queue, line)
+            }
+            @Expect(queue.countByStatus("processed"), processedBaseline + 4)
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+            @Expect(queue.countByStatus("pending"), 0)
+            for (item in 0..4) {
+                let deliveryId = "${sessionId}-event-${item}"
+                @Expect(queue.findStatus(deliveryId), "processed")
             }
             let runningLease = readGcmPluginLease(leasePath)
             @Expect(runningLease.ok, true)
@@ -500,6 +537,27 @@ public class GitCodeWebhookETest {
             @Expect(stopped.ok, true)
             @Expect(stopped.status, "stopped")
             @Expect(stopped.portReleased, true)
+            let finalLines = sink.snapshot()
+            @Expect(finalLines.size, 4)
+            let finalDeliveryIds = HashSet<String>()
+            let finalAttemptTokens = HashSet<String>()
+            for (line in finalLines) {
+                let decoded = decodeServiceFrame(line)
+                @Expect(decoded.ok, true)
+                let payload = JsonValue.fromStr(decoded.frame.payload).asObject()
+                let deliveryId = firstJsonString(payload, ["deliveryId"])
+                let attemptToken = firstJsonString(payload, ["attemptToken"])
+                @Expect(finalDeliveryIds.contains(deliveryId), false)
+                @Expect(finalAttemptTokens.contains(attemptToken), false)
+                @Expect(decoded.frame.correlationId, attemptToken)
+                finalDeliveryIds.add(deliveryId)
+                finalAttemptTokens.add(attemptToken)
+            }
+            @Expect(finalDeliveryIds.size, 4)
+            @Expect(finalAttemptTokens.size, 4)
+            for (item in 0..4) {
+                @Expect(finalDeliveryIds.contains("${sessionId}-event-${item}"), true)
+            }
             shutdownCompleted = true
             let stoppedLease = readGcmPluginLease(leasePath)
             @Expect(stoppedLease.ok, true)
@@ -1924,6 +1982,10 @@ public class GitCodeWebhookETest {
             for (_ in 0..600) { longText += "边界中文🙂" }
             state.addAudit(AuditRecord("s2-b1-${settleAtMs}", status: "accepted", reason: longText))
             let queue = WebhookQueue(config.webhook.queueDir)
+            let deliveryId = "s2-b1-recovery-${settleAtMs}"
+            let eventId = "s2-b1-event-${settleAtMs}"
+            let attemptToken = "s2-b1-token-${settleAtMs}"
+            this.queueAwaitingHostDelivery(queue, deliveryId, eventId, attemptToken, admitted: true)
             let control = GcmWebhookStopBoundaryControl()
             let loop = WebhookProcessorLoopRuntime(
                 config,
@@ -1949,20 +2011,47 @@ public class GitCodeWebhookETest {
                     case Some(value) => value.get(Duration.second)
                     case None => throw Exception("processor stop was not started")
                 }
-                if (settleAtMs <= deadlineMs) {
+                if (settleAtMs < deadlineMs) {
                     @Expect(boundary.ok, true)
                     @Expect(boundary.status, "stopped")
                     @Expect(boundary.workerSettled, true)
+                    @Expect(queue.countByStatus("pending"), 1)
+                    @Expect(queue.countByStatus("awaiting-host"), 0)
                 } else {
                     @Expect(boundary.ok, false)
                     @Expect(boundary.status, "processor_stop_timeout")
-                    @Expect(boundary.workerSettled, false)
+                    @Expect(boundary.workerSettled, true)
+                    @Expect(queue.countByStatus("pending"), 0)
+                    @Expect(queue.countByStatus("awaiting-host"), 1)
                 }
                 @Expect((MonoTime.now() - started).toMilliseconds() < 200, true)
                 control.release()
                 let settled = loop.stop(timeoutMs: 500)
                 @Expect(settled.ok, true)
                 @Expect(settled.workerSettled, true)
+                @Expect(queue.countByStatus("pending"), 1)
+                @Expect(queue.countByStatus("awaiting-host"), 0)
+                @Expect(queue.countByStatus("processed"), 0)
+                let staleCompletion = ServiceFrame(
+                    "response",
+                    "stale-completion-${settleAtMs}",
+                    GCM_SERVICE_PLUGIN_ID,
+                    method: "emitCapabilityEvent",
+                    capabilityId: "gitcode.event.accepted",
+                    correlationId: attemptToken,
+                    payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, attemptToken, "completion", "completed"))
+                )
+                let stale = handleGcmPluginInputLineWithJobs(
+                    encodeServiceFrame(staleCompletion).trimAscii(),
+                    config,
+                    runtime,
+                    state,
+                    GcmScanJobStore(maxConcurrent: 1),
+                    webhookQueue: Some<WebhookQueue>(queue)
+                )
+                @Expect(stale.ok, false)
+                @Expect(stale.frame.frameType, "")
+                @Expect(queue.countByStatus("pending") + queue.countByStatus("awaiting-host") + queue.countByStatus("processed"), 1)
                 @Expect(runtime.store.save(state), true)
                 let stateBytes = File.readFrom(Path(config.statePath))
                 let decoded = try { String.fromUtf8(stateBytes) } catch (_: Exception) { "" }
@@ -2607,6 +2696,235 @@ public class GitCodeWebhookETest {
         @Expect(queue.countByStatus("processing"), 0)
         @Expect(queue.countByStatus("awaiting-host"), 0)
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func s2U1CancelledAndRetryAcksReturnThirtyDeliveriesToPending(): Unit {
+        let dir = tempDir("gcm-s2-u1-cancelled-retry")
+        let config = enabledConfig(dir.join("queue").toString())
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let jobs = GcmScanJobStore(maxConcurrent: 1)
+        for (i in 0..30) {
+            let deliveryId = "s2-u1-${i}"
+            let eventId = "s2-u1-event-${i}"
+            let attemptToken = "s2-u1-token-${i}"
+            this.queueAwaitingHostDelivery(queue, deliveryId, eventId, attemptToken, receivedAtMs: 1000 + i, admitted: i % 2 == 0)
+            let ackStatus = if (i % 2 == 0) { "cancelled" } else { "retry" }
+            let ack = ServiceFrame(
+                "response",
+                "s2-u1-ack-${i}",
+                GCM_SERVICE_PLUGIN_ID,
+                method: "emitCapabilityEvent",
+                capabilityId: "gitcode.event.accepted",
+                correlationId: attemptToken,
+                payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, attemptToken, "admission", ackStatus))
+            )
+            let consumed = handleGcmPluginInputLineWithJobs(
+                encodeServiceFrame(ack).trimAscii(),
+                config,
+                runtime,
+                state,
+                jobs,
+                webhookQueue: Some<WebhookQueue>(queue)
+            )
+            @Expect(consumed.ok, true)
+            @Expect(consumed.frame.frameType, "")
+        }
+        @Expect(queue.countByStatus("pending"), 30)
+        @Expect(queue.countByStatus("awaiting-host"), 0)
+        @Expect(queue.countByStatus("processing"), 0)
+        @Expect(queue.countByStatus("processed"), 0)
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func s2P1ShutdownKeepsTwelveCompletedDeliveriesTerminal(): Unit {
+        let dir = tempDir("gcm-s2-p1-completed-shutdown")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.statePath = dir.join("state.json").toString()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        for (i in 0..12) {
+            let deliveryId = "s2-p1-completed-${i}"
+            let eventId = "s2-p1-event-${i}"
+            let attemptToken = "s2-p1-token-${i}"
+            this.queueAwaitingHostDelivery(queue, deliveryId, eventId, attemptToken, receivedAtMs: 2000 + i)
+            let delivery = queue.loadDelivery(deliveryId).getOrThrow()
+            let line = try { String.fromUtf8(File.readFrom(Path(delivery.hostFramePath))) } catch (_: Exception) { "" }
+            this.completeAcceptedFrameThroughHostAck(config, runtime, state, queue, line)
+        }
+        @Expect(queue.countByStatus("processed"), 12)
+        @Expect(queue.countByStatus("awaiting-host"), 0)
+        let loop = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "s2-p1-session", 901, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let instance = GcmPluginRuntimeInstance(
+            runtime,
+            state,
+            Some<String>(leasePath),
+            None<GcmPluginLeaseHeartbeatRuntime>,
+            loop,
+            listener,
+            leaseIdentity: Some<GcmPluginLease>(lease)
+        )
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            let stopped = shutdownGcmPluginRuntime(instance, reason: "s2_p1_completed", timeoutMs: 1000)
+            @Expect(stopped.ok, true)
+            @Expect(stopped.status, "stopped")
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
+            @Expect(queue.countByStatus("processed"), 12)
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+            @Expect(queue.countByStatus("pending"), 0)
+        } finally {
+            let _ = loop.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1TimedOutShutdownRecoversAdmittedDeliveryAndFencesOldAck(): Unit {
+        let dir = tempDir("gcm-s2-n1-timeout-restart")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.statePath = dir.join("state.json").toString()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let deliveryId = "s2-n1-delivery"
+        let eventId = "s2-n1-event"
+        let oldToken = "s2-n1-token-1"
+        this.queueAwaitingHostDelivery(queue, deliveryId, eventId, oldToken, admitted: true)
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let latch = GcmWebhookShutdownLatch()
+        let loop = WebhookProcessorLoopRuntime(
+            config,
+            runtime,
+            state,
+            queue,
+            idleSleepMs: 1,
+            beforeTickForTest: Some<() -> Unit>({=> latch.block()})
+        )
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "s2-n1-session", 902, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let instance = GcmPluginRuntimeInstance(
+            runtime,
+            state,
+            Some<String>(leasePath),
+            None<GcmPluginLeaseHeartbeatRuntime>,
+            loop,
+            listener,
+            leaseIdentity: Some<GcmPluginLease>(lease)
+        )
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            loop.start()
+            @Expect(gcmWebhookWaitUntil({ => latch.hasEntered() }), true)
+            let timedOut = shutdownGcmPluginRuntime(instance, reason: "s2_n1_timeout", timeoutMs: 20)
+            @Expect(timedOut.ok, false)
+            @Expect(timedOut.processorStatus, "processor_stop_timeout")
+            @Expect(readGcmPluginLease(leasePath).lease.state, "running")
+            @Expect(queue.countByStatus("awaiting-host"), 1)
+            @Expect(queue.countByStatus("pending"), 0)
+
+            latch.release()
+            let settled = shutdownGcmPluginRuntime(instance, reason: "s2_n1_retry", timeoutMs: 1000)
+            @Expect(settled.ok, true)
+            @Expect(settled.status, "stopped")
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+            @Expect(queue.countByStatus("pending"), 1)
+
+            let staleCompletion = ServiceFrame(
+                "response",
+                "s2-n1-stale",
+                GCM_SERVICE_PLUGIN_ID,
+                method: "emitCapabilityEvent",
+                capabilityId: "gitcode.event.accepted",
+                correlationId: oldToken,
+                payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, oldToken, "completion", "completed"))
+            )
+            let stale = handleGcmPluginInputLineWithJobs(
+                encodeServiceFrame(staleCompletion).trimAscii(),
+                config,
+                runtime,
+                state,
+                GcmScanJobStore(maxConcurrent: 1),
+                webhookQueue: Some<WebhookQueue>(queue)
+            )
+            @Expect(stale.ok, false)
+            @Expect(stale.frame.frameType, "")
+            @Expect(queue.countByStatus("pending"), 1)
+
+            let sink = GcmMemoryLineSink()
+            let restarted = processWebhookBatch(
+                config,
+                runtime,
+                state,
+                queue,
+                nowMs: 5000,
+                maxItems: 1,
+                eventWriter: Some<GcmPluginStdioWriter>(GcmPluginStdioWriter(sink))
+            )
+            @Expect(restarted.claimed, 1)
+            @Expect(sink.lines.size, 1)
+            let retriedFrame = decodeServiceFrame(sink.lines[0])
+            @Expect(retriedFrame.ok, true)
+            @Expect(retriedFrame.frame.correlationId == oldToken, false)
+            this.completeAcceptedFrameThroughHostAck(config, runtime, state, queue, sink.lines[0])
+            @Expect(queue.countByStatus("processed"), 1)
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+            @Expect(queue.countByStatus("pending"), 0)
+        } finally {
+            latch.release()
+            let _ = loop.stop(timeoutMs: 500)
+            let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func s2N1QueueRecoveryFailureKeepsLeaseRunning(): Unit {
+        let dir = tempDir("gcm-s2-n1-recovery-failure")
+        let config = enabledConfig(dir.join("queue").toString())
+        config.statePath = dir.join("state.json").toString()
+        let queue = WebhookQueue(config.webhook.queueDir)
+        Directory.create(Path(config.webhook.queueDir), recursive: true)
+        let awaitingPath = Path(config.webhook.queueDir).join("awaiting-host")
+        try { remove(awaitingPath, recursive: true) } catch (_: Exception) { () }
+        File.writeTo(awaitingPath, "not-a-directory".toArray())
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let loop = WebhookProcessorLoopRuntime(config, runtime, state, queue)
+        let listener = WebhookHttpServerRuntime(config, queue)
+        let leasePath = dir.join("lease.json").toString()
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "s2-n1-recovery-failed", 903, 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let instance = GcmPluginRuntimeInstance(
+            runtime,
+            state,
+            Some<String>(leasePath),
+            None<GcmPluginLeaseHeartbeatRuntime>,
+            loop,
+            listener,
+            leaseIdentity: Some<GcmPluginLease>(lease)
+        )
+        try {
+            @Expect(writeGcmPluginLease(leasePath, lease).ok, true)
+            let failed = shutdownGcmPluginRuntime(instance, reason: "s2_n1_recovery_failed", timeoutMs: 1000)
+            @Expect(failed.ok, false)
+            @Expect(failed.status, "cleanup_pending")
+            @Expect(failed.processorStatus, "processor_queue_recovery_failed")
+            @Expect(failed.stateStatus, "cleanup_pending")
+            @Expect(failed.leaseStatus, "cleanup_pending")
+            @Expect(readGcmPluginLease(leasePath).lease.state, "running")
+        } finally {
+            let _ = listener.stop(timeoutMs: 500)
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
     }
 
     private func reviewFactsIssuePayload(email!: String = "alice@example.com", action!: String = "open", body!: String = "details"): String {
