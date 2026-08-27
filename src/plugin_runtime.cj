@@ -981,13 +981,15 @@ private class GcmPluginMainDebugOptions {
     public let leasePath: String
     public let sessionId: String
     public let parentPid: Int64
-    public init(stdinPath: String, lineSink: ?GcmPluginLineSink, disableLease: Bool, leasePath: String, sessionId: String, parentPid: Int64) {
+    public let beforeInitializeWrite: ?(WebhookProcessorLoopSnapshot) -> Unit
+    public init(stdinPath: String, lineSink: ?GcmPluginLineSink, disableLease: Bool, leasePath: String, sessionId: String, parentPid: Int64, beforeInitializeWrite: ?(WebhookProcessorLoopSnapshot) -> Unit) {
         this.stdinPath = stdinPath.trimAscii()
         this.lineSink = lineSink
         this.disableLease = disableLease
         this.leasePath = leasePath.trimAscii()
         this.sessionId = sessionId.trimAscii()
         this.parentPid = parentPid
+        this.beforeInitializeWrite = beforeInitializeWrite
     }
 }
 
@@ -1001,10 +1003,11 @@ public func gcmPluginMainForTest(
     disableLease!: Bool = true,
     leasePath!: String = "",
     sessionId!: String = "",
-    parentPid!: Int64 = 0
+    parentPid!: Int64 = 0,
+    beforeInitializeWrite!: ?(WebhookProcessorLoopSnapshot) -> Unit = None<(WebhookProcessorLoopSnapshot) -> Unit>
 ): Int64 {
     synchronized(gcmPluginMainDebugLock) {
-        gcmPluginMainDebugOptions = Some<GcmPluginMainDebugOptions>(GcmPluginMainDebugOptions(stdinPath, Some<GcmPluginLineSink>(lineSink), disableLease, leasePath, sessionId, parentPid))
+        gcmPluginMainDebugOptions = Some<GcmPluginMainDebugOptions>(GcmPluginMainDebugOptions(stdinPath, Some<GcmPluginLineSink>(lineSink), disableLease, leasePath, sessionId, parentPid, beforeInitializeWrite))
     }
     try {
         gcmPluginMain(args)
@@ -1067,7 +1070,6 @@ public func gcmPluginMain(args: Array<String>): Int64 {
     let listener = WebhookHttpServerRuntime(loaded.config, queue)
     let _ = listener.start()
     let processorLoop = WebhookProcessorLoopRuntime(loaded.config, runtime, state, queue, pluginStdioMode: true)
-    processorLoop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
     let startedAtMs = DateTime.now().toUnixTimeStamp().toMilliseconds()
     var heartbeatRuntime: ?GcmPluginLeaseHeartbeatRuntime = None<GcmPluginLeaseHeartbeatRuntime>
     let leaseFromEnv = match (debug) {
@@ -1096,7 +1098,18 @@ public func gcmPluginMain(args: Array<String>): Int64 {
         listenerSnapshot: Some<WebhookHttpServerSnapshot>(listener.snapshot()),
         processorSnapshot: Some<WebhookProcessorLoopSnapshot>(processorLoop.snapshot())
     )
-    writer.writeFrame(ServiceFrame("response", "initialize", GCM_SERVICE_PLUGIN_ID, method: "initialize", payload: gcmInitializeResponsePayload(initResult)))
+    match (debug) {
+        case Some(options) => options.beforeInitializeWrite?(processorLoop.snapshot())
+        case None => ()
+    }
+    try {
+        writer.writeFrame(ServiceFrame("response", "initialize", GCM_SERVICE_PLUGIN_ID, method: "initialize", payload: gcmInitializeResponsePayload(initResult)))
+    } catch (e: Exception) {
+        appendGcmRuntimeDiagnostic("plugin_initialize_write_failed", detail: "errorHash=${redactServicePayload(e.message).rawHash}")
+        shutdownGcmPluginRuntime(pluginRuntime, reason: "initialize_write_failed")
+        return 2
+    }
+    processorLoop.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
     let stdinPath = match (debug) {
         case Some(options) => options.stdinPath
         case None => ""

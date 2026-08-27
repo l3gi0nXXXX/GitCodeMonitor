@@ -1,11 +1,13 @@
 package gitcodemonitor
 
+import std.collection.*
 import std.fs.{Directory, File, Path, exists, remove}
 import std.net.*
 import std.process.*
 import std.sync.*
 import std.time.*
 import std.unittest.testmacro.*
+import stdx.encoding.json.JsonValue
 
 private class GcmShutdownTestLatch {
     private let entered = AtomicBool(false)
@@ -51,6 +53,19 @@ private class GcmShutdownFailOnce {
         }
         if (shouldFail) { throw Exception("close failed token=secret /Users/private 中文🙂") }
     }
+}
+
+private class GcmInitializeFailingLineSink <: GcmPluginLineSink {
+    private let lock = Mutex()
+    private var writes: Int64 = 0
+
+    public func writeln(_line: String): Unit {
+        synchronized(this.lock) { this.writes++ }
+        throw Exception("initialize sink failed token=secret /Users/private 中文🙂")
+    }
+
+    public func flush(): Unit {}
+    public func writeCount(): Int64 { synchronized(this.lock) { this.writes } }
 }
 
 private func gcmShutdownWaitUntil(predicate: () -> Bool, timeoutMs!: Int64 = 1000): Bool {
@@ -133,6 +148,34 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     private func writeConfig(path: String, text!: String = "{\"monitor\":{\"fullScanIntervalMinutes\":10,\"dryRun\":true,\"statePath\":\".gitcodemonitor/state.json\"},\"gitcode\":{\"baseUrl\":\"https://api.gitcode.com/api/v5\",\"token\":\"fake-token\"}}"): Unit {
         File.writeTo(Path(path), text.toArray())
+    }
+
+    private func prepareStartupRetryDelivery(
+        queue: WebhookQueue,
+        deliveryId: String,
+        eventId: String,
+        oldAttemptToken: String,
+        pendingBeforeStart!: Bool = true
+    ): String {
+        @Expect(queue.enqueue(
+            GitCodeWebhookDelivery(deliveryId, "main", "Issue Hook", 1000, "body-中文🙂", "", "pending", 0, "", 0, "ip"),
+            "{}".toArray()
+        ).ok, true)
+        @Expect(queue.claim(1000, 1).size, 1)
+        let savedFrame = ServiceFrame(
+            "event",
+            oldAttemptToken,
+            GCM_SERVICE_PLUGIN_ID,
+            method: "emitCapabilityEvent",
+            capabilityId: "gitcode.event.accepted",
+            correlationId: oldAttemptToken,
+            payload: "{\"deliveryId\":\"${deliveryId}\",\"eventId\":\"${eventId}\",\"attemptToken\":\"${oldAttemptToken}\",\"title\":\"中文🙂\"}"
+        )
+        @Expect(queue.markAwaitingHost(deliveryId, eventId, oldAttemptToken, encodeServiceFrame(savedFrame)).ok, true)
+        if (pendingBeforeStart) {
+            @Expect(queue.markHostRetry(deliveryId, eventId, oldAttemptToken, "host_ack_lost", 0).ok, true)
+        }
+        "${sanitizeDeliveryIdForPath(deliveryId)}:1000:${eventId}:2"
     }
 
     private func readFixture(path: String): String {
@@ -552,6 +595,207 @@ public class GitCodeMonitorPluginRuntimeTest {
             } finally {
                 try { remove(dir, recursive: true) } catch (_: Exception) { () }
             }
+        }
+    }
+
+    @TestCase
+    public func startupInitializeResponsePrecedesRecoveredPendingEventAndCompletes(): Unit {
+        let dir = tempRuntimeDir("gcm-startup-init-before-event-中文🙂")
+        let port = gcmShutdownTemporaryPort()
+        @Expect(port > 0, true)
+        let configPath = dir.join("config.json").toString()
+        let statePath = dir.join("state.json").toString()
+        let queueDir = dir.join("queue").toString()
+        let stdinPath = dir.join("stdin.fifo").toString()
+        let leasePath = dir.join("lease.json").toString()
+        let deliveryId = "启动投递🙂"
+        let eventId = "启动事件🙂"
+        let oldAttemptToken = "旧-attempt🙂-1"
+        writeConfig(
+            configPath,
+            text: "{" +
+                "\"monitor\":{\"fullScanIntervalMinutes\":10,\"dryRun\":true,\"statePath\":\"${statePath}\"}," +
+                "\"gitcode\":{\"baseUrl\":\"https://api.gitcode.invalid/api/v5\",\"token\":\"fake-startup-token\",\"webhook\":{" +
+                "\"enabled\":true,\"bindHost\":\"127.0.0.1\",\"port\":${port},\"queueDir\":\"${queueDir}\"," +
+                "\"processor\":{\"enabled\":true,\"maxBatchSize\":1}," +
+                "\"endpoints\":[{\"id\":\"main\",\"path\":\"/webhooks/gitcode/main\",\"token\":\"fake-startup-token\",\"allowedEvents\":[\"Issue Hook\"]}]}}}"
+        )
+        let queue = WebhookQueue(queueDir)
+        let newAttemptToken = prepareStartupRetryDelivery(queue, deliveryId, eventId, oldAttemptToken)
+        let admission = ServiceFrame(
+            "response",
+            "startup-admission",
+            GCM_SERVICE_PLUGIN_ID,
+            method: "emitCapabilityEvent",
+            capabilityId: "gitcode.event.accepted",
+            correlationId: newAttemptToken,
+            payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, newAttemptToken, "admission", "accepted"))
+        )
+        let completion = ServiceFrame(
+            "request",
+            "startup-completion",
+            GCM_SERVICE_PLUGIN_ID,
+            method: "emitCapabilityEvent",
+            capabilityId: "gitcode.event.accepted",
+            correlationId: "confirm-startup-中文🙂",
+            payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, newAttemptToken, "completion", "completed"))
+        )
+        let stop = ServiceFrame(
+            "request",
+            "startup-stop",
+            GCM_SERVICE_PLUGIN_ID,
+            method: "stop",
+            correlationId: "startup-stop-correlation",
+            payload: "{}"
+        )
+        let input = encodeServiceFrame(admission).trimAscii() + "\n" +
+            encodeServiceFrame(completion).trimAscii() + "\n" + encodeServiceFrame(stop).trimAscii() + "\n"
+        let fifoMaker = launch(
+            "/usr/bin/mkfifo",
+            [stdinPath],
+            stdIn: ProcessRedirect.Discard,
+            stdOut: ProcessRedirect.Discard,
+            stdErr: ProcessRedirect.Discard
+        )
+        try { let _ = fifoMaker.wait(timeout: Duration.second) } catch (_: Exception) { () }
+        @Expect(exists(Path(stdinPath)), true)
+        let sink = GcmMemoryLineSink()
+        var inputFuture = None<Future<Unit>>
+        let beforeInitializeWriteObservations = ArrayList<WebhookProcessorLoopSnapshot>()
+        try {
+            inputFuture = Some(spawn {
+                let eventReady = gcmShutdownWaitUntil({ => sink.snapshot().size >= 2 }, timeoutMs: 3000)
+                File.writeTo(Path(stdinPath), input.toArray())
+                if (!eventReady) { throw Exception("startup event was not emitted") }
+            })
+            @Expect(gcmPluginMainForTest(
+                ["--config", configPath],
+                stdinPath,
+                sink,
+                disableLease: false,
+                leasePath: leasePath,
+                sessionId: "session-startup-order-中文🙂",
+                parentPid: 202,
+                beforeInitializeWrite: Some({ snapshot: WebhookProcessorLoopSnapshot =>
+                    beforeInitializeWriteObservations.add(snapshot)
+                })
+            ), 0)
+            match (inputFuture) {
+                case Some(value) => value.get(Duration.second * 3)
+                case None => @Expect(false, true)
+            }
+            let lines = sink.snapshot()
+            @Expect(beforeInitializeWriteObservations.size, 1)
+            @Expect(beforeInitializeWriteObservations[0].processorStatus, "not_started")
+            @Expect(lines.size, 4)
+            for (line in lines) {
+                @Expect(decodeServiceFrame(line).ok, true)
+                @Expect(line.contains("fake-startup-token"), false)
+                @Expect(line.contains("/Users/"), false)
+            }
+            let initialize = decodeServiceFrame(lines[0]).frame
+            @Expect(initialize.frameType, "response")
+            @Expect(initialize.method, "initialize")
+            @Expect(initialize.frameId, "initialize")
+            let emitted = decodeServiceFrame(lines[1]).frame
+            @Expect(emitted.frameType, "event")
+            @Expect(emitted.method, "emitCapabilityEvent")
+            @Expect(emitted.capabilityId, "gitcode.event.accepted")
+            @Expect(emitted.correlationId, newAttemptToken)
+            let emittedPayload = JsonValue.fromStr(emitted.payload).asObject()
+            @Expect(firstJsonString(emittedPayload, ["deliveryId"]), deliveryId)
+            @Expect(firstJsonString(emittedPayload, ["eventId"]), eventId)
+            @Expect(firstJsonString(emittedPayload, ["attemptToken"]), newAttemptToken)
+            @Expect(emitted.payload.contains("中文🙂"), true)
+            let confirmed = decodeServiceFrame(lines[2]).frame
+            @Expect(confirmed.frameType, "response")
+            @Expect(confirmed.correlationId, "confirm-startup-中文🙂")
+            let confirmedPayload = JsonValue.fromStr(confirmed.payload).asObject()
+            @Expect(firstJsonString(confirmedPayload, ["status"]), "host_completed")
+            @Expect(firstJsonString(confirmedPayload, ["deliveryId"]), deliveryId)
+            @Expect(firstJsonString(confirmedPayload, ["eventId"]), eventId)
+            @Expect(firstJsonString(confirmedPayload, ["attemptToken"]), newAttemptToken)
+            let stopped = decodeServiceFrame(lines[3]).frame
+            @Expect(stopped.method, "stop")
+            @Expect(stopped.correlationId, "startup-stop-correlation")
+            @Expect(queue.findStatus(deliveryId), "processed")
+            @Expect(queue.countByStatus("processed"), 1)
+            @Expect(queue.countByStatus("pending"), 0)
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+            @Expect(readGcmPluginLease(leasePath).lease.state, "stopped")
+            @Expect(gcmShutdownCanBindPort(port), true)
+        } finally {
+            match (inputFuture) {
+                case Some(value) => try { value.get(Duration.second * 3) } catch (_: Exception) { () }
+                case None => ()
+            }
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        }
+    }
+
+    @TestCase
+    public func startupInitializeWriteFailureStopsUnstartedProcessorWithoutLeak(): Unit {
+        let dir = tempRuntimeDir("gcm-startup-init-write-failure")
+        let port = gcmShutdownTemporaryPort()
+        @Expect(port > 0, true)
+        let configPath = dir.join("config.json").toString()
+        let statePath = dir.join("state.json").toString()
+        let queueDir = dir.join("queue").toString()
+        let stdinPath = dir.join("stdin.txt").toString()
+        let leasePath = dir.join("lease.json").toString()
+        writeConfig(
+            configPath,
+            text: "{" +
+                "\"monitor\":{\"fullScanIntervalMinutes\":10,\"dryRun\":true,\"statePath\":\"${statePath}\"}," +
+                "\"gitcode\":{\"baseUrl\":\"https://api.gitcode.invalid/api/v5\",\"token\":\"fake-init-failure-token\",\"webhook\":{" +
+                "\"enabled\":true,\"bindHost\":\"127.0.0.1\",\"port\":${port},\"queueDir\":\"${queueDir}\"," +
+                "\"processor\":{\"enabled\":true,\"maxBatchSize\":1}," +
+                "\"endpoints\":[{\"id\":\"main\",\"path\":\"/webhooks/gitcode/main\",\"token\":\"fake-init-failure-token\",\"allowedEvents\":[\"Issue Hook\"]}]}}}"
+        )
+        File.writeTo(Path(stdinPath), "".toArray())
+        let deliveryId = "失败启动投递🙂"
+        let eventId = "失败启动事件🙂"
+        let oldAttemptToken = "失败-old-attempt🙂-1"
+        let queue = WebhookQueue(queueDir)
+        let _ = prepareStartupRetryDelivery(queue, deliveryId, eventId, oldAttemptToken, pendingBeforeStart: false)
+        let sink = GcmInitializeFailingLineSink()
+        let beforeInitializeWriteObservations = ArrayList<WebhookProcessorLoopSnapshot>()
+        try {
+            @Expect(gcmPluginMainForTest(
+                ["--config", configPath],
+                stdinPath,
+                sink,
+                disableLease: false,
+                leasePath: leasePath,
+                sessionId: "session-init-write-failure",
+                parentPid: 202,
+                beforeInitializeWrite: Some({ snapshot: WebhookProcessorLoopSnapshot =>
+                    beforeInitializeWriteObservations.add(snapshot)
+                })
+            ), 2)
+            @Expect(beforeInitializeWriteObservations.size, 1)
+            @Expect(beforeInitializeWriteObservations[0].processorStatus, "not_started")
+            @Expect(sink.writeCount(), 1)
+            @Expect(gcmShutdownPortAcceptsHealth(port), false)
+            @Expect(gcmShutdownCanBindPort(port), true)
+            let lease = readGcmPluginLease(leasePath)
+            @Expect(lease.ok, true)
+            @Expect(lease.lease.state, "stopped")
+            @Expect(queue.findStatus(deliveryId), "pending")
+            @Expect(queue.loadDelivery(deliveryId).getOrThrow().admissionState, "recovered")
+            @Expect(queue.countByStatus("pending"), 1)
+            @Expect(queue.countByStatus("processing"), 0)
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+            @Expect(queue.countByStatus("processed"), 0)
+            let diagnostics = try { String.fromUtf8(File.readFrom(dir.join("listener-diagnostics.log"))) } catch (_: Exception) { "" }
+            @Expect(diagnostics.contains("phase=plugin_initialize_write_failed"), true)
+            @Expect(diagnostics.contains("phase=plugin_shutdown_processor_done status=stopped"), true)
+            @Expect(diagnostics.contains("phase=plugin_shutdown_done status=stopped"), true)
+            @Expect(diagnostics.contains("token=secret"), false)
+            @Expect(diagnostics.contains("/Users/private"), false)
+            @Expect(diagnostics.contains("fake-init-failure-token"), false)
+        } finally {
+            try { remove(dir, recursive: true) } catch (_: Exception) { () }
         }
     }
 
