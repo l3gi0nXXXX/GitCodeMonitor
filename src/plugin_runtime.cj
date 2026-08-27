@@ -1345,7 +1345,7 @@ public func handleGcmPluginInputLineWithJobs(
         return GcmPluginFrameHandleResult(false, frame: gcmPluginErrorFrame("decode-error", "", decoded.errorKind, decoded.diagnostic))
     }
     let frame = decoded.frame
-    if (frame.frameType == "response" && frame.method == "emitCapabilityEvent") {
+    if ((frame.frameType == "response" || frame.frameType == "request") && frame.method == "emitCapabilityEvent") {
         return handleGcmEventAck(frame, webhookQueue)
     }
     if (frame.serviceId != GCM_SERVICE_PLUGIN_ID) {
@@ -1482,35 +1482,62 @@ public func handleGcmPluginInputLineWithJobs(
 private func handleGcmEventAck(frame: ServiceFrame, webhookQueue: ?WebhookQueue): GcmPluginFrameHandleResult {
     if (frame.serviceId != GCM_SERVICE_PLUGIN_ID || frame.capabilityId != "gitcode.event.accepted") {
         appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=ack_identity_mismatch")
-        return GcmPluginFrameHandleResult(false)
+        return gcmEventAckHandleResult(frame, false, "ack_identity_mismatch")
     }
     let parsed = parseGcmEventAckPayload(frame.payload)
     if (!parsed.ok) {
         appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=${parsed.status}")
-        return GcmPluginFrameHandleResult(false)
+        return gcmEventAckHandleResult(frame, false, parsed.status)
     }
     let ack = parsed.ack
-    if (frame.correlationId != ack.attemptToken) {
+    let transportValid = if (ack.phase == "admission") {
+        frame.frameType == "response" && frame.correlationId == ack.attemptToken
+    } else {
+        frame.frameType == "request" && !frame.correlationId.isEmpty()
+    }
+    if (!transportValid) {
         appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=ack_identity_mismatch")
-        return GcmPluginFrameHandleResult(false)
+        return gcmEventAckHandleResult(frame, false, "ack_identity_mismatch", ack: ack)
     }
     let queue = match (webhookQueue) {
         case Some(value) => value
         case None =>
             appendGcmRuntimeDiagnostic("event_ack_rejected", detail: "status=ack_queue_unavailable")
-            return GcmPluginFrameHandleResult(false)
+            return gcmEventAckHandleResult(frame, false, "ack_queue_unavailable", ack: ack)
     }
-    let transition = if (ack.phase == "admission" && ack.status == "accepted") {
-        queue.markHostAdmitted(ack.deliveryId, ack.eventId, ack.attemptToken)
-    } else if (ack.phase == "admission") {
-        queue.markHostRetry(ack.deliveryId, ack.eventId, ack.attemptToken, "host_${ack.status}", DateTime.now().toUnixTimeStamp().toMilliseconds() + 1000)
-    } else {
-        queue.markHostCompleted(ack.deliveryId, ack.eventId, ack.attemptToken)
+    if (ack.phase == "admission") {
+        let transition = if (ack.status == "accepted") {
+            queue.markHostAdmitted(ack.deliveryId, ack.eventId, ack.attemptToken)
+        } else {
+            queue.markHostRetry(ack.deliveryId, ack.eventId, ack.attemptToken, "host_${ack.status}", DateTime.now().toUnixTimeStamp().toMilliseconds() + 1000)
+        }
+        if (!transition.ok) {
+            appendGcmRuntimeDiagnostic("event_ack_ignored", detail: "status=${transition.status}")
+        }
+        return GcmPluginFrameHandleResult(transition.ok)
     }
-    if (!transition.ok) {
+
+    let transition = queue.markHostCompleted(ack.deliveryId, ack.eventId, ack.attemptToken)
+    let durable = transition.ok && (transition.status == "host_completed" || transition.status == "already_completed")
+    if (!durable) {
         appendGcmRuntimeDiagnostic("event_ack_ignored", detail: "status=${transition.status}")
     }
-    GcmPluginFrameHandleResult(transition.ok)
+    gcmEventAckHandleResult(frame, durable, transition.status, ack: ack)
+}
+
+private func gcmEventAckHandleResult(
+    frame: ServiceFrame,
+    ok: Bool,
+    status: String,
+    ack!: GcmEventAck = GcmEventAck("", "", "", "", "", "")
+): GcmPluginFrameHandleResult {
+    if (frame.frameType != "request") { return GcmPluginFrameHandleResult(ok) }
+    let payload = "{\"ok\":${ok},\"status\":\"${jsonEscape(status)}\"," +
+        "\"protocolVersion\":\"${jsonEscape(ack.protocolVersion)}\"," +
+        "\"deliveryId\":\"${jsonEscape(ack.deliveryId)}\"," +
+        "\"eventId\":\"${jsonEscape(ack.eventId)}\"," +
+        "\"attemptToken\":\"${jsonEscape(ack.attemptToken)}\"}"
+    GcmPluginFrameHandleResult(ok, frame: gcmPluginResponseFrame(frame, ok, status, payload))
 }
 
 public func handleGcmPluginInputLinesForTest(lines: Array<String>, config: MonitorConfig, runtime: RuntimeContainer, state: MonitorState): Array<String> {

@@ -336,12 +336,12 @@ public class GitCodeWebhookETest {
         @Expect(queue.loadDelivery(deliveryId).getOrThrow().admissionState, "admitted")
 
         let completion = ServiceFrame(
-            "response",
+            "request",
             "test-completion-${attemptToken}",
             GCM_SERVICE_PLUGIN_ID,
             method: "emitCapabilityEvent",
             capabilityId: "gitcode.event.accepted",
-            correlationId: attemptToken,
+            correlationId: "confirm-${attemptToken}",
             payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, attemptToken, "completion", "completed"))
         )
         let completed = handleGcmPluginInputLineWithJobs(
@@ -353,7 +353,13 @@ public class GitCodeWebhookETest {
             webhookQueue: Some<WebhookQueue>(queue)
         )
         @Expect(completed.ok, true)
-        @Expect(completed.frame.frameType, "")
+        @Expect(completed.frame.frameType, "response")
+        @Expect(completed.frame.correlationId, "confirm-${attemptToken}")
+        let confirmation = JsonValue.fromStr(completed.frame.payload).asObject()
+        @Expect(firstJsonString(confirmation, ["status"]), "host_completed")
+        @Expect(firstJsonString(confirmation, ["deliveryId"]), deliveryId)
+        @Expect(firstJsonString(confirmation, ["eventId"]), eventId)
+        @Expect(firstJsonString(confirmation, ["attemptToken"]), attemptToken)
         @Expect(queue.findStatus(deliveryId), "processed")
     }
 
@@ -2538,21 +2544,122 @@ public class GitCodeWebhookETest {
         let duplicate = handleGcmPluginInputLineWithJobs(encodeServiceFrame(acceptedAck).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1), webhookQueue: Some<WebhookQueue>(queue))
         @Expect(duplicate.ok, true)
         @Expect(duplicate.frame.frameType, "")
-        let stale = ServiceFrame("response", "ack-stale", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "事件🙂::0", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", "事件🙂::0", "completion", "completed")))
-        @Expect(handleGcmPluginInputLineWithJobs(encodeServiceFrame(stale).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1), webhookQueue: Some<WebhookQueue>(queue)).ok, false)
-        let completedAck = ServiceFrame("response", "ack-c", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", token, "completion", "completed")))
+        let stale = ServiceFrame("request", "ack-stale", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "confirm-stale", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", "事件🙂::0", "completion", "completed")))
+        let staleResult = handleGcmPluginInputLineWithJobs(encodeServiceFrame(stale).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1), webhookQueue: Some<WebhookQueue>(queue))
+        @Expect(staleResult.ok, false)
+        @Expect(staleResult.frame.frameType, "response")
+        @Expect(staleResult.frame.payload.contains("\"status\":\"stale_completion_ack\""), true)
+        let completedAck = ServiceFrame("request", "ack-c", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "confirm-事件🙂-1", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", token, "completion", "completed")))
         let completed = handleGcmPluginInputLineWithJobs(encodeServiceFrame(completedAck).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1), webhookQueue: Some<WebhookQueue>(queue))
         @Expect(completed.ok, true)
-        @Expect(completed.frame.frameType, "")
+        @Expect(completed.frame.frameType, "response")
+        @Expect(completed.frame.correlationId, "confirm-事件🙂-1")
+        @Expect(completed.frame.payload.contains("\"status\":\"host_completed\""), true)
         @Expect(queue.findStatus("投递🙂"), "processed")
-        let wrongService = ServiceFrame("response", "ack-wrong-service", "other-service", method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", token, "completion", "completed")))
+        let wrongService = ServiceFrame("request", "ack-wrong-service", "other-service", method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "confirm-wrong-service", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", token, "completion", "completed")))
         let rejectedService = handleGcmPluginInputLineWithJobs(encodeServiceFrame(wrongService).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1), webhookQueue: Some<WebhookQueue>(queue))
         @Expect(rejectedService.ok, false)
-        @Expect(rejectedService.frame.frameType, "")
-        let wrongCapability = ServiceFrame("response", "ack-wrong-capability", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.ignored", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", token, "completion", "completed")))
+        @Expect(rejectedService.frame.frameType, "response")
+        let wrongCapability = ServiceFrame("request", "ack-wrong-capability", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.ignored", correlationId: "confirm-wrong-capability", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "投递🙂", "事件🙂", token, "completion", "completed")))
         let rejectedCapability = handleGcmPluginInputLineWithJobs(encodeServiceFrame(wrongCapability).trimAscii(), config, runtime, state, GcmScanJobStore(maxConcurrent: 1), webhookQueue: Some<WebhookQueue>(queue))
         @Expect(rejectedCapability.ok, false)
-        @Expect(rejectedCapability.frame.frameType, "")
+        @Expect(rejectedCapability.frame.frameType, "response")
+        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+
+    @TestCase
+    public func c01C02C03C10C11CompletionConfirmationIsDurableIdempotentAndStrict(): Unit {
+        // C01 admission one-way; C02 durable completion response; C03 lost-response replay;
+        // C10 100 duplicate confirmations; C11 malformed/stale/write-failure isolation.
+        let dir = tempDir("gcm-completion-confirmation")
+        let config = enabledConfig(dir.join("queue").toString())
+        let queue = WebhookQueue(config.webhook.queueDir)
+        let deliveryId = "确认投递🙂"
+        let eventId = "确认事件🙂"
+        let attemptToken = "业务-attempt🙂-1"
+        @Expect(queue.enqueue(GitCodeWebhookDelivery(deliveryId, "main", "Issue Hook", 1000, "body", "", "pending", 0, "", 0, "ip"), "{}".toArray()).ok, true)
+        @Expect(queue.claim(1000, 1).size, 1)
+        let hostFrame = ServiceFrame("event", attemptToken, GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: attemptToken, payload: "{\"deliveryId\":\"${deliveryId}\",\"eventId\":\"${eventId}\",\"attemptToken\":\"${attemptToken}\"}")
+        @Expect(queue.markAwaitingHost(deliveryId, eventId, attemptToken, encodeServiceFrame(hostFrame)).ok, true)
+        let runtime = RuntimeContainer(config)
+        let state = MonitorState()
+        let jobs = GcmScanJobStore(maxConcurrent: 1)
+
+        let admission = ServiceFrame("response", "c01-admission", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: attemptToken, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, attemptToken, "admission", "accepted")))
+        let admitted = handleGcmPluginInputLineWithJobs(encodeServiceFrame(admission).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+        @Expect(admitted.ok, true)
+        @Expect(admitted.frame.frameType, "")
+        @Expect(queue.loadDelivery(deliveryId).getOrThrow().admissionState, "admitted")
+
+        let completionPayload = encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, attemptToken, "completion", "completed"))
+        let firstCompletion = ServiceFrame("request", "c02-completion", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "transport-confirm-1", payload: completionPayload)
+        let first = handleGcmPluginInputLineWithJobs(encodeServiceFrame(firstCompletion).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+        @Expect(first.ok, true)
+        @Expect(first.frame.frameType, "response")
+        @Expect(first.frame.method, "emitCapabilityEvent")
+        @Expect(first.frame.capabilityId, "gitcode.event.accepted")
+        @Expect(first.frame.correlationId, "transport-confirm-1")
+        @Expect(first.frame.payload.contains("\"ok\":true"), true)
+        @Expect(first.frame.payload.contains("\"status\":\"host_completed\""), true)
+        @Expect(first.frame.payload.contains("\"attemptToken\":\"${attemptToken}\""), true)
+        @Expect(decodeServiceFrame(encodeServiceFrame(first.frame).trimAscii()).ok, true)
+        @Expect(queue.findStatus(deliveryId), "processed")
+        let processedTruth = String.fromUtf8(File.readFrom(Path(queue.statusPath("processed", deliveryId))))
+        let firstAckOfAck = handleGcmPluginInputLineWithJobs(encodeServiceFrame(first.frame).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+        @Expect(firstAckOfAck.ok, false)
+        @Expect(firstAckOfAck.frame.frameType, "")
+        @Expect(handleGcmPluginInputLinesForTest([encodeServiceFrame(first.frame).trimAscii()], config, runtime, state).size, 0)
+        @Expect(String.fromUtf8(File.readFrom(Path(queue.statusPath("processed", deliveryId)))), processedTruth)
+        @Expect(queue.countByStatus("processed"), 1)
+        @Expect(queue.countByStatus("awaiting-host"), 0)
+
+        // Treat the first response as lost. Every replay confirms the same durable four-tuple.
+        for (i in 0..100) {
+            let replay = ServiceFrame("request", "c10-replay-${i}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "transport-replay-${i}", payload: completionPayload)
+            let confirmed = handleGcmPluginInputLineWithJobs(encodeServiceFrame(replay).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+            @Expect(confirmed.ok, true)
+            @Expect(confirmed.frame.frameType, "response")
+            @Expect(confirmed.frame.correlationId, "transport-replay-${i}")
+            @Expect(confirmed.frame.payload.contains("\"status\":\"already_completed\""), true)
+            @Expect(decodeServiceFrame(encodeServiceFrame(confirmed.frame).trimAscii()).ok, true)
+            if (i == 0) {
+                let duplicateAckOfAck = handleGcmPluginInputLineWithJobs(encodeServiceFrame(confirmed.frame).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+                @Expect(duplicateAckOfAck.ok, false)
+                @Expect(duplicateAckOfAck.frame.frameType, "")
+                @Expect(handleGcmPluginInputLinesForTest([encodeServiceFrame(confirmed.frame).trimAscii()], config, runtime, state).size, 0)
+                @Expect(String.fromUtf8(File.readFrom(Path(queue.statusPath("processed", deliveryId)))), processedTruth)
+            }
+        }
+        @Expect(queue.countByStatus("processed"), 1)
+        @Expect(queue.countByStatus("awaiting-host"), 0)
+        @Expect(queue.countByStatus("pending"), 0)
+
+        let stalePayload = encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, "业务-attempt🙂-0", "completion", "completed"))
+        let stale = ServiceFrame("request", "c11-stale", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "transport-stale", payload: stalePayload)
+        let staleResult = handleGcmPluginInputLineWithJobs(encodeServiceFrame(stale).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+        @Expect(staleResult.ok, false)
+        @Expect(staleResult.frame.payload.contains("\"status\":\"stale_completion_ack\""), true)
+        let malformed = ServiceFrame("request", "c11-malformed", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "transport-malformed", payload: "{")
+        let malformedResult = handleGcmPluginInputLineWithJobs(encodeServiceFrame(malformed).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+        @Expect(malformedResult.ok, false)
+        @Expect(malformedResult.frame.payload.contains("\"status\":\"ack_invalid_json\""), true)
+        @Expect(queue.countByStatus("processed"), 1)
+
+        let failureQueue = WebhookQueue(dir.join("failure-queue").toString())
+        @Expect(failureQueue.enqueue(GitCodeWebhookDelivery("failure-delivery", "main", "Issue Hook", 2000, "body", "", "pending", 0, "", 0, "ip"), "{}".toArray()).ok, true)
+        @Expect(failureQueue.claim(2000, 1).size, 1)
+        @Expect(failureQueue.markAwaitingHost("failure-delivery", "failure-event", "failure-token", encodeServiceFrame(hostFrame)).ok, true)
+        @Expect(failureQueue.markHostAdmitted("failure-delivery", "failure-event", "failure-token").ok, true)
+        let processedPath = dir.join("failure-queue").join("processed")
+        remove(processedPath, recursive: true)
+        File.writeTo(processedPath, "not-a-directory".toArray())
+        let failedCompletion = ServiceFrame("request", "c11-write-failure", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "transport-write-failure", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", "failure-delivery", "failure-event", "failure-token", "completion", "completed")))
+        let failed = handleGcmPluginInputLineWithJobs(encodeServiceFrame(failedCompletion).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(failureQueue))
+        @Expect(failed.ok, false)
+        @Expect(failed.frame.frameType, "response")
+        @Expect(failed.frame.payload.contains("\"ok\":false"), true)
+        @Expect(failed.frame.payload.contains("\"status\":\"queue_transition_failed\""), true)
+        @Expect(failureQueue.findStatus("failure-delivery"), "awaiting-host")
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
     }
 
@@ -2687,8 +2794,10 @@ public class GitCodeWebhookETest {
             emitted.add(eventId)
             let admission = ServiceFrame("response", "admission-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "admission", "accepted")))
             @Expect(handleGcmPluginInputLineWithJobs(encodeServiceFrame(admission).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue)).frame.frameType, "")
-            let completion = ServiceFrame("response", "completion-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "completion", "completed")))
-            @Expect(handleGcmPluginInputLineWithJobs(encodeServiceFrame(completion).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue)).frame.frameType, "")
+            let completion = ServiceFrame("request", "completion-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "confirm-${deliveryId}", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "completion", "completed")))
+            let confirmation = handleGcmPluginInputLineWithJobs(encodeServiceFrame(completion).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+            @Expect(confirmation.frame.frameType, "response")
+            @Expect(confirmation.frame.payload.contains("\"status\":\"host_completed\""), true)
         }
         @Expect(emitted.size, expected.size)
         @Expect(queue.countByStatus("processed"), 108)
