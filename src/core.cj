@@ -2606,6 +2606,22 @@ func applyWebhookSection(config: MonitorConfig, obj: JsonObject): Unit {
             } catch (_: Exception) { () }
         case None => ()
     }
+    var processor = config.webhook.processor
+    match (obj.get("processor")) {
+        case Some(value) =>
+            try {
+                let section = value.asObject()
+                processor = WebhookProcessorConfig(
+                    enabled: firstJsonBool(section, ["enabled"], processor.enabled),
+                    maxBatchSize: webhookProcessorInt(section, "maxBatchSize", processor.maxBatchSize),
+                    maxAttempts: webhookProcessorInt(section, "maxAttempts", processor.maxAttempts),
+                    maxHostInFlight: webhookProcessorInt(section, "maxHostInFlight", processor.maxHostInFlight),
+                    maxHostInFlightBytes: webhookProcessorInt(section, "maxHostInFlightBytes", processor.maxHostInFlightBytes),
+                    hostSendMinIntervalMs: webhookProcessorInt(section, "hostSendMinIntervalMs", processor.hostSendMinIntervalMs)
+                )
+            } catch (_: Exception) { processor = WebhookProcessorConfig(maxHostInFlight: -1) }
+        case None => ()
+    }
     let enabled = firstJsonBool(obj, ["enabled"], config.webhook.enabled)
     let bindHost = firstNonEmpty([firstJsonString(obj, ["bindHost", "host"]), config.webhook.bindHost])
     let port = firstPositiveOrDefault(firstJsonInt(obj, ["port"]), config.webhook.port)
@@ -2624,9 +2640,17 @@ func applyWebhookSection(config: MonitorConfig, obj: JsonObject): Unit {
         deadLetterDir: if (deadLetterDir.isEmpty()) { "" } else { deadLetterDir },
         ackMode: ackMode,
         endpoints: if (endpoints.size > 0) { endpoints.toArray() } else { config.webhook.endpoints },
-        processor: config.webhook.processor,
+        processor: processor,
         reconcile: config.webhook.reconcile
     )
+}
+
+// Missing values retain defaults; malformed and explicit zero values remain invalid.
+func webhookProcessorInt(obj: JsonObject, name: String, fallback: Int64): Int64 {
+    match (obj.get(name)) {
+        case Some(value) => Int64.parse(value.asInt().toString())
+        case None => fallback
+    }
 }
 
 func parseWebhookEndpoint(obj: JsonObject): WebhookEndpointConfig {

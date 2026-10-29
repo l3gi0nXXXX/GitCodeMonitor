@@ -32,10 +32,17 @@ public class WebhookProcessorConfig {
     public let enabled: Bool
     public let maxBatchSize: Int64
     public let maxAttempts: Int64
-    public init(enabled!: Bool = true, maxBatchSize!: Int64 = 20, maxAttempts!: Int64 = 5) {
+    public let maxHostInFlight: Int64
+    public let maxHostInFlightBytes: Int64
+    public let hostSendMinIntervalMs: Int64
+    public init(enabled!: Bool = true, maxBatchSize!: Int64 = 20, maxAttempts!: Int64 = 5,
+        maxHostInFlight!: Int64 = 2, maxHostInFlightBytes!: Int64 = 524288, hostSendMinIntervalMs!: Int64 = 500) {
         this.enabled = enabled
         this.maxBatchSize = if (maxBatchSize <= 0) { 20 } else { maxBatchSize }
         this.maxAttempts = if (maxAttempts <= 0) { 5 } else { maxAttempts }
+        this.maxHostInFlight = maxHostInFlight
+        this.maxHostInFlightBytes = maxHostInFlightBytes
+        this.hostSendMinIntervalMs = hostSendMinIntervalMs
     }
 }
 
@@ -107,6 +114,12 @@ public func defaultWebhookReceiverConfigForStatePath(statePath: String): Webhook
 }
 
 public func validateWebhookReceiverConfig(config: WebhookReceiverConfig): WebhookConfigValidationResult {
+    let processor = config.processor
+    if (processor.maxHostInFlight < 1 || processor.maxHostInFlight > 2 ||
+        processor.maxHostInFlightBytes < 1 || processor.maxHostInFlightBytes > 524288 ||
+        processor.hostSendMinIntervalMs < 500 || processor.hostSendMinIntervalMs > 60000) {
+        return WebhookConfigValidationResult(false, status: "invalid_config", diagnostic: "invalid_host_flow_limits")
+    }
     if (!config.enabled) { return WebhookConfigValidationResult(true) }
     if (config.bindHost.isEmpty()) { return WebhookConfigValidationResult(false, status: "invalid_bind_host") }
     if (config.port < 1 || config.port > 65535) { return WebhookConfigValidationResult(false, status: "invalid_port") }
