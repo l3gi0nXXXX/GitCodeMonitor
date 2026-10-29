@@ -1334,19 +1334,22 @@ public class GitCodeWebhookETest {
 
     @TestCase
     public func p1Ut01DuplicateRuntimeEventDoesNotAdvanceStateVersionOrAudit(): Unit {
-        let config = defaultConfig()
-        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
-        let state = MonitorState()
-        let event = GitCodeEvent("gitcode:cangjie/compiler:pr:71", "cangjie", "compiler", "pr", "71", "alice", "", "https://gitcode.com/cangjie/compiler/pulls/71", "Fix parser")
-        state.markSeen(event.id)
-        let versionBefore = state.version()
-        let auditCountBefore = state.audit.size
+        let fixture = GcmIsolatedTestConfigFixture("p1Ut01DuplicateRuntimeEventDoesNotAdvanceStateVersionOrAudit")
+        try {
+            let config = fixture.config()
+            let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+            let state = MonitorState()
+            let event = GitCodeEvent("gitcode:cangjie/compiler:pr:71", "cangjie", "compiler", "pr", "71", "alice", "", "https://gitcode.com/cangjie/compiler/pulls/71", "Fix parser")
+            state.markSeen(event.id)
+            let versionBefore = state.version()
+            let auditCountBefore = state.audit.size
 
-        let result = processRuntimeEvent(config, state, event, baselineMode: false)
+            let result = processRuntimeEvent(config, state, event, baselineMode: false)
 
-        @Expect(result.duplicateEvents, 1)
-        @Expect(state.version(), versionBefore)
-        @Expect(state.audit.size, auditCountBefore)
+            @Expect(result.duplicateEvents, 1)
+            @Expect(state.version(), versionBefore)
+            @Expect(state.audit.size, auditCountBefore)
+        } finally { fixture.cleanup() }
     }
 
     @TestCase

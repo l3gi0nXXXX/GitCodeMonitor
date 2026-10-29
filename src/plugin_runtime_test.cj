@@ -9,6 +9,25 @@ import std.time.*
 import std.unittest.testmacro.*
 import stdx.encoding.json.JsonValue
 
+// Explicit paths keep legacy runtime/writeback tests independent of the repository cwd.
+class GcmIsolatedTestConfigFixture {
+    public let root: Path
+    public init(name: String) {
+        this.root = Path("/tmp").join("gcm-safe-fixture-${name}-${DateTime.now().toUnixTimeStamp().toNanoseconds()}")
+        Directory.create(this.root, recursive: true)
+    }
+    public func config(): MonitorConfig {
+        let config = defaultConfig()
+        config.statePath = this.root.join("state.json").toString()
+        config.webhook = WebhookReceiverConfig(queueDir: this.root.join("queue").toString())
+        config
+    }
+    public func cleanup(): Unit {
+        remove(this.root, recursive: true)
+        if (exists(this.root)) { throw Exception("test_fixture_cleanup_failed") }
+    }
+}
+
 private class GcmShutdownTestLatch {
     private let entered = AtomicBool(false)
     private let released = AtomicBool(false)
@@ -1411,10 +1430,13 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     @TestCase
     public func pluginModeRuntimeUsesCapturedHttpSenderWhenLoggerCannotBeRedirected(): Unit {
-        let config = defaultConfig()
-        @Expect(configuredHttpTransport(config), "native")
-        let runtime = RuntimeContainer(config, pluginStdioMode: true)
-        @Expect(runtime.httpTransportKind, "curl")
+        let fixture = GcmIsolatedTestConfigFixture("pluginModeRuntimeUsesCapturedHttpSenderWhenLoggerCannotBeRedirected")
+        try {
+            let config = fixture.config()
+            @Expect(configuredHttpTransport(config), "native")
+            let runtime = RuntimeContainer(config, pluginStdioMode: true)
+            @Expect(runtime.httpTransportKind, "curl")
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
@@ -1679,30 +1701,33 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     @TestCase
     public func writebackPayloadParsesEscapedStringsAndBooleansStructurally(): Unit {
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedRepos = ["Cangjie/community"]
-        let writer = FakeCommentWriter()
-        let runtime = GcmRuntime(config, writer: writer)
-        let draft = "line one\nline two \"quoted\""
-        let payload = "{" +
-            "\"eventId\":\"e1\"," +
-            "\"repo\":\"Cangjie/community\"," +
-            "\"kind\":\"issue\"," +
-            "\"number\":\"1\"," +
-            "\"url\":\"https://gitcode.com/Cangjie/community/issues/1\"," +
-            "\"draft\":\"${jsonEscape(draft)}\"," +
-            "\"safety\":\"approved\"," +
-            "\"needsHumanReview\":false," +
-            "\"duplicate\":false" +
-            "}"
-        let applied = handleGcmWritebackApplyResult(payload, runtime)
-        @Expect(applied.ok, true)
-        @Expect(applied.writerCalled, true)
-        @Expect(writer.written.size, 1)
-        @Expect(writer.written[0].contains("line two \"quoted\""), true)
+        let fixture = GcmIsolatedTestConfigFixture("writebackPayloadParsesEscapedStringsAndBooleansStructurally")
+        try {
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedRepos = ["Cangjie/community"]
+            let writer = FakeCommentWriter()
+            let runtime = GcmRuntime(config, writer: writer)
+            let draft = "line one\nline two \"quoted\""
+            let payload = "{" +
+                "\"eventId\":\"e1\"," +
+                "\"repo\":\"Cangjie/community\"," +
+                "\"kind\":\"issue\"," +
+                "\"number\":\"1\"," +
+                "\"url\":\"https://gitcode.com/Cangjie/community/issues/1\"," +
+                "\"draft\":\"${jsonEscape(draft)}\"," +
+                "\"safety\":\"approved\"," +
+                "\"needsHumanReview\":false," +
+                "\"duplicate\":false" +
+                "}"
+            let applied = handleGcmWritebackApplyResult(payload, runtime)
+            @Expect(applied.ok, true)
+            @Expect(applied.writerCalled, true)
+            @Expect(writer.written.size, 1)
+            @Expect(writer.written[0].contains("line two \"quoted\""), true)
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
@@ -1869,24 +1894,27 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     @TestCase
     public func writebackApplyUsesFakeWriterOnlyWhenGateAllows(): Unit {
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedRepos = ["Cangjie/community"]
-        let writer = FakeCommentWriter()
-        let runtime = GcmRuntime(config, writer: writer)
-        let payload = "{\"eventId\":\"e1\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe draft\",\"safety\":\"approved\"}"
-        let applied = handleGcmWritebackApplyResult(payload, runtime)
-        @Expect(applied.ok, true)
-        @Expect(applied.writerCalled, true)
-        @Expect(applied.posted, true)
-        @Expect(writer.written.size, 1)
-        @Expect(writer.written[0].contains(SELF_MARKER), false)
+        let fixture = GcmIsolatedTestConfigFixture("writebackApplyUsesFakeWriterOnlyWhenGateAllows")
+        try {
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedRepos = ["Cangjie/community"]
+            let writer = FakeCommentWriter()
+            let runtime = GcmRuntime(config, writer: writer)
+            let payload = "{\"eventId\":\"e1\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe draft\",\"safety\":\"approved\"}"
+            let applied = handleGcmWritebackApplyResult(payload, runtime)
+            @Expect(applied.ok, true)
+            @Expect(applied.writerCalled, true)
+            @Expect(applied.posted, true)
+            @Expect(writer.written.size, 1)
+            @Expect(writer.written[0].contains(SELF_MARKER), false)
 
-        let blocked = handleGcmWritebackApplyResult(payload.replace("\"approved\"", "\"rejected\""), runtime)
-        @Expect(blocked.writerCalled, false)
-        @Expect(blocked.decision.reason, "safety_rejected")
+            let blocked = handleGcmWritebackApplyResult(payload.replace("\"approved\"", "\"rejected\""), runtime)
+            @Expect(blocked.writerCalled, false)
+            @Expect(blocked.decision.reason, "safety_rejected")
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
@@ -1963,58 +1991,61 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     @TestCase
     public func writebackApplyResultHonorsOrgScopeDeniedReposAndLegacyAllowlist(): Unit {
-        let payload = "{\"eventId\":\"wb-scope-p4-e2e\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe draft\",\"safety\":\"approved\"}"
+        let fixture = GcmIsolatedTestConfigFixture("writebackApplyResultHonorsOrgScopeDeniedReposAndLegacyAllowlist")
+        try {
+            let payload = "{\"eventId\":\"wb-scope-p4-e2e\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe draft\",\"safety\":\"approved\"}"
 
-        let orgConfig = defaultConfig()
-        orgConfig.fullScanIntervalMinutes = 10
-        orgConfig.autoReply = true
-        orgConfig.dryRun = false
-        orgConfig.writebackScope.allowedOrgs = ["cangjie"]
-        let orgWriter = FakeCommentWriter()
-        let orgRuntime = GcmRuntime(orgConfig, writer: orgWriter)
-        let orgApplied = handleGcmWritebackApplyResult(payload, orgRuntime)
-        @Expect(orgApplied.writerCalled, true)
-        @Expect(orgApplied.posted, true)
-        @Expect(orgWriter.written.size, 1)
+            let orgConfig = fixture.config()
+            orgConfig.fullScanIntervalMinutes = 10
+            orgConfig.autoReply = true
+            orgConfig.dryRun = false
+            orgConfig.writebackScope.allowedOrgs = ["cangjie"]
+            let orgWriter = FakeCommentWriter()
+            let orgRuntime = GcmRuntime(orgConfig, writer: orgWriter)
+            let orgApplied = handleGcmWritebackApplyResult(payload, orgRuntime)
+            @Expect(orgApplied.writerCalled, true)
+            @Expect(orgApplied.posted, true)
+            @Expect(orgWriter.written.size, 1)
 
-        let deniedConfig = defaultConfig()
-        deniedConfig.fullScanIntervalMinutes = 10
-        deniedConfig.autoReply = true
-        deniedConfig.dryRun = false
-        deniedConfig.writebackScope.allowedOrgs = ["cangjie"]
-        deniedConfig.writebackScope.deniedRepos = ["Cangjie/community"]
-        let deniedWriter = FakeCommentWriter()
-        let deniedRuntime = GcmRuntime(deniedConfig, writer: deniedWriter)
-        let deniedApplied = handleGcmWritebackApplyResult(payload, deniedRuntime)
-        @Expect(deniedApplied.writerCalled, false)
-        @Expect(deniedApplied.decision.reason, "repo_denied_by_writeback_scope")
-        @Expect(deniedWriter.written.size, 0)
+            let deniedConfig = fixture.config()
+            deniedConfig.fullScanIntervalMinutes = 10
+            deniedConfig.autoReply = true
+            deniedConfig.dryRun = false
+            deniedConfig.writebackScope.allowedOrgs = ["cangjie"]
+            deniedConfig.writebackScope.deniedRepos = ["Cangjie/community"]
+            let deniedWriter = FakeCommentWriter()
+            let deniedRuntime = GcmRuntime(deniedConfig, writer: deniedWriter)
+            let deniedApplied = handleGcmWritebackApplyResult(payload, deniedRuntime)
+            @Expect(deniedApplied.writerCalled, false)
+            @Expect(deniedApplied.decision.reason, "repo_denied_by_writeback_scope")
+            @Expect(deniedWriter.written.size, 0)
 
-        let legacyConfig = defaultConfig()
-        legacyConfig.fullScanIntervalMinutes = 10
-        legacyConfig.autoReply = true
-        legacyConfig.dryRun = false
-        legacyConfig.repoAllowlist = ["Cangjie/community"]
-        let legacyApplied = handleGcmWritebackApplyResult(payload, GcmRuntime(legacyConfig))
-        @Expect(legacyApplied.writerCalled, false)
-        @Expect(legacyApplied.decision.reason, "repo_not_allowlisted")
+            let legacyConfig = fixture.config()
+            legacyConfig.fullScanIntervalMinutes = 10
+            legacyConfig.autoReply = true
+            legacyConfig.dryRun = false
+            legacyConfig.repoAllowlist = ["Cangjie/community"]
+            let legacyApplied = handleGcmWritebackApplyResult(payload, GcmRuntime(legacyConfig))
+            @Expect(legacyApplied.writerCalled, false)
+            @Expect(legacyApplied.decision.reason, "repo_not_allowlisted")
 
-        let otherOrgConfig = defaultConfig()
-        otherOrgConfig.fullScanIntervalMinutes = 10
-        otherOrgConfig.autoReply = true
-        otherOrgConfig.dryRun = false
-        otherOrgConfig.writebackScope.allowedOrgs = ["cangjie-sig"]
-        let otherOrgApplied = handleGcmWritebackApplyResult(payload, GcmRuntime(otherOrgConfig))
-        @Expect(otherOrgApplied.writerCalled, false)
-        @Expect(otherOrgApplied.decision.reason, "repo_not_allowlisted")
+            let otherOrgConfig = fixture.config()
+            otherOrgConfig.fullScanIntervalMinutes = 10
+            otherOrgConfig.autoReply = true
+            otherOrgConfig.dryRun = false
+            otherOrgConfig.writebackScope.allowedOrgs = ["cangjie-sig"]
+            let otherOrgApplied = handleGcmWritebackApplyResult(payload, GcmRuntime(otherOrgConfig))
+            @Expect(otherOrgApplied.writerCalled, false)
+            @Expect(otherOrgApplied.decision.reason, "repo_not_allowlisted")
 
-        let rejected = handleGcmWritebackApplyResult(payload.replace("\"approved\"", "\"rejected\""), GcmRuntime(orgConfig))
-        @Expect(rejected.writerCalled, false)
-        @Expect(rejected.decision.reason, "safety_rejected")
+            let rejected = handleGcmWritebackApplyResult(payload.replace("\"approved\"", "\"rejected\""), GcmRuntime(orgConfig))
+            @Expect(rejected.writerCalled, false)
+            @Expect(rejected.decision.reason, "safety_rejected")
 
-        let secret = handleGcmWritebackApplyResult(payload.replace("safe draft", "Authorization: Bearer secret"), GcmRuntime(orgConfig))
-        @Expect(secret.writerCalled, false)
-        @Expect(secret.decision.reason, "secret_detected")
+            let secret = handleGcmWritebackApplyResult(payload.replace("safe draft", "Authorization: Bearer secret"), GcmRuntime(orgConfig))
+            @Expect(secret.writerCalled, false)
+            @Expect(secret.decision.reason, "secret_detected")
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
@@ -2126,224 +2157,230 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     @TestCase
     public func t2GcmPosNegBoundWritebackUsesStoreFallbackPayloadCompatPriority(): Unit {
-        // T2-GCM-POS-001, T2-GCM-POS-002, T2-GCM-NEG-001, T2-GCM-NEG-002, T2-GCM-BOUND-001, T5-E2E-BOUND-001, T5-E2E-REG-001
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedRepos = ["Cangjie/community"]
-        let store = GcmMaintainerContextStore()
-        @Expect(store.put(GcmMaintainerContext("event-store", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@store"], codeownerMentions: ["@owner"], contextSource: "store")).ok, true)
-        let writer = FakeCommentWriter()
-        let runtime = GcmRuntime(config, writer: writer, maintainerContextStore: store)
-        let payload = "{\"eventId\":\"event-store\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\",\"maintainers\":{\"teamLeaders\":[\"@payload\"]}}"
+        let fixture = GcmIsolatedTestConfigFixture("t2GcmPosNegBoundWritebackUsesStoreFallbackPayloadCompatPriority")
+        try {
+            // T2-GCM-POS-001, T2-GCM-POS-002, T2-GCM-NEG-001, T2-GCM-NEG-002, T2-GCM-BOUND-001, T5-E2E-BOUND-001, T5-E2E-REG-001
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedRepos = ["Cangjie/community"]
+            let store = GcmMaintainerContextStore()
+            @Expect(store.put(GcmMaintainerContext("event-store", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@store"], codeownerMentions: ["@owner"], contextSource: "store")).ok, true)
+            let writer = FakeCommentWriter()
+            let runtime = GcmRuntime(config, writer: writer, maintainerContextStore: store)
+            let payload = "{\"eventId\":\"event-store\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\",\"maintainers\":{\"teamLeaders\":[\"@payload\"]}}"
 
-        let applied = handleGcmWritebackApplyResult(payload, runtime)
-        @Expect(applied.posted, true)
-        @Expect(applied.contextSource, "store")
-        @Expect(applied.teamLeaderCount, 1)
-        @Expect(applied.codeownerCount, 1)
-        @Expect(writer.written[0].contains("@store，@owner"), true)
-        @Expect(writer.written[0].contains("@payload"), false)
+            let applied = handleGcmWritebackApplyResult(payload, runtime)
+            @Expect(applied.posted, true)
+            @Expect(applied.contextSource, "store")
+            @Expect(applied.teamLeaderCount, 1)
+            @Expect(applied.codeownerCount, 1)
+            @Expect(writer.written[0].contains("@store，@owner"), true)
+            @Expect(writer.written[0].contains("@payload"), false)
 
-        let compat = handleGcmWritebackApplyResult(payload.replace("event-store", "event-compat"), GcmRuntime(config, writer: FakeCommentWriter()))
-        @Expect(compat.contextSource, "payload_compat")
-        @Expect(compat.teamLeaderCount, 1)
+            let compat = handleGcmWritebackApplyResult(payload.replace("event-store", "event-compat"), GcmRuntime(config, writer: FakeCommentWriter()))
+            @Expect(compat.contextSource, "payload_compat")
+            @Expect(compat.teamLeaderCount, 1)
 
-        let unavailableWriter = FakeCommentWriter()
-        let unavailable = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-none\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
-            GcmRuntime(config, writer: unavailableWriter))
-        @Expect(unavailable.posted, true)
-        @Expect(unavailable.contextSource, "unavailable")
-        @Expect(unavailable.maintainerMentionAppended, false)
-        @Expect(unavailableWriter.written[0].contains("@"), false)
+            let unavailableWriter = FakeCommentWriter()
+            let unavailable = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-none\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
+                GcmRuntime(config, writer: unavailableWriter))
+            @Expect(unavailable.posted, true)
+            @Expect(unavailable.contextSource, "unavailable")
+            @Expect(unavailable.maintainerMentionAppended, false)
+            @Expect(unavailableWriter.written[0].contains("@"), false)
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
     public func t3GcmEmailSenderAndWritebackSemanticsUseOnlyFakeTransport(): Unit {
-        // T3-GCM-POS-001, T3-GCM-POS-002, T3-GCM-NEG-001, T3-GCM-NEG-002, T3-GCM-NEG-003, T3-GCM-NEG-004, T3-GCM-BOUND-001, T3-GCM-BOUND-004, T3-GCM-REG-001, T5-E2E-POS-003, T5-E2E-NEG-001, T5-E2E-NEG-002, T5-E2E-BOUND-002, E0-UNIT-001, E0-POS-001, E0-NEG-001, E3-POS-003, E3-NEG-001, E3-BOUND-001, E3-BOUND-002, E4-POS-001, E4-NEG-001
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedRepos = ["Cangjie/community"]
-        config.maintainerNotificationEmail = MaintainerNotificationEmailConfig(
-            enabled: true,
-            smtp: MaintainerSmtpConfig("smtp.example.test", 465, "ssl", "bot@example.com", "GCM_FAKE_SMTP_PASSWORD"),
-            from: "bot@example.com",
-            replyTo: "bot@example.com",
-            allowedDomains: ["example.com"],
-            addressBook: [("@alice", ["Alice@Example.com"]), ("@bob", ["bob@example.com", "ALICE@example.com"])]
-        )
-        let store = GcmMaintainerContextStore()
-        @Expect(store.put(GcmMaintainerContext("event-mail", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], codeownerMentions: ["@bob"], contextSource: "store")).ok, true)
-        let emailSender = FakeMaintainerEmailSender()
-        let writer = FakeCommentWriter()
-        let runtime = GcmRuntime(config, writer: writer, maintainerContextStore: store, emailSender: emailSender)
+        let fixture = GcmIsolatedTestConfigFixture("t3GcmEmailSenderAndWritebackSemanticsUseOnlyFakeTransport")
+        try {
+            // T3-GCM-POS-001, T3-GCM-POS-002, T3-GCM-NEG-001, T3-GCM-NEG-002, T3-GCM-NEG-003, T3-GCM-NEG-004, T3-GCM-BOUND-001, T3-GCM-BOUND-004, T3-GCM-REG-001, T5-E2E-POS-003, T5-E2E-NEG-001, T5-E2E-NEG-002, T5-E2E-BOUND-002, E0-UNIT-001, E0-POS-001, E0-NEG-001, E3-POS-003, E3-NEG-001, E3-BOUND-001, E3-BOUND-002, E4-POS-001, E4-NEG-001
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedRepos = ["Cangjie/community"]
+            config.maintainerNotificationEmail = MaintainerNotificationEmailConfig(
+                enabled: true,
+                smtp: MaintainerSmtpConfig("smtp.example.test", 465, "ssl", "bot@example.com", "GCM_FAKE_SMTP_PASSWORD"),
+                from: "bot@example.com",
+                replyTo: "bot@example.com",
+                allowedDomains: ["example.com"],
+                addressBook: [("@alice", ["Alice@Example.com"]), ("@bob", ["bob@example.com", "ALICE@example.com"])]
+            )
+            let store = GcmMaintainerContextStore()
+            @Expect(store.put(GcmMaintainerContext("event-mail", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], codeownerMentions: ["@bob"], contextSource: "store")).ok, true)
+            let emailSender = FakeMaintainerEmailSender()
+            let writer = FakeCommentWriter()
+            let runtime = GcmRuntime(config, writer: writer, maintainerContextStore: store, emailSender: emailSender)
 
-        let sent = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
-            runtime)
-        @Expect(sent.posted, true)
-        @Expect(sent.emailNotificationStatus, "sent")
-        @Expect(sent.emailSentCount, 2)
-        let sentAudit = runtime.state.audit[runtime.state.audit.size - 1]
-        @Expect(sentAudit.emailNotificationStatus, "sent")
-        @Expect(sentAudit.emailSentCount, 2)
-        @Expect(sentAudit.emailFailedCount, 0)
-        @Expect(sentAudit.emailRetryable, false)
-        let sentStateJson = stateToJson(runtime.state).toJsonString()
-        @Expect(sentStateJson.contains("\"emailNotificationStatus\""), true)
-        @Expect(sentStateJson.contains("\"sent\""), true)
-        @Expect(sentStateJson.contains("\"emailSentCount\""), true)
-        @Expect(sentStateJson.contains("GCM_FAKE_SMTP_PASSWORD"), false)
-        @Expect(emailSender.messages.size, 1)
-        @Expect(emailSender.messages[0].recipients.size, 2)
-        @Expect(emailSender.messages[0].body.contains("safe draft"), false)
-        @Expect(emailSender.messages[0].body.contains("token="), false)
+            let sent = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
+                runtime)
+            @Expect(sent.posted, true)
+            @Expect(sent.emailNotificationStatus, "sent")
+            @Expect(sent.emailSentCount, 2)
+            let sentAudit = runtime.state.audit[runtime.state.audit.size - 1]
+            @Expect(sentAudit.emailNotificationStatus, "sent")
+            @Expect(sentAudit.emailSentCount, 2)
+            @Expect(sentAudit.emailFailedCount, 0)
+            @Expect(sentAudit.emailRetryable, false)
+            let sentStateJson = stateToJson(runtime.state).toJsonString()
+            @Expect(sentStateJson.contains("\"emailNotificationStatus\""), true)
+            @Expect(sentStateJson.contains("\"sent\""), true)
+            @Expect(sentStateJson.contains("\"emailSentCount\""), true)
+            @Expect(sentStateJson.contains("GCM_FAKE_SMTP_PASSWORD"), false)
+            @Expect(emailSender.messages.size, 1)
+            @Expect(emailSender.messages[0].recipients.size, 2)
+            @Expect(emailSender.messages[0].body.contains("safe draft"), false)
+            @Expect(emailSender.messages[0].body.contains("token="), false)
 
-        let dry = defaultConfig()
-        dry.fullScanIntervalMinutes = 10
-        dry.autoReply = true
-        dry.dryRun = true
-        dry.writebackScope.allowedRepos = ["Cangjie/community"]
-        let blockedSender = FakeMaintainerEmailSender()
-        let blocked = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"token=secret\",\"safety\":\"approved\"}",
-            GcmRuntime(dry, writer: FakeCommentWriter(), maintainerContextStore: store, emailSender: blockedSender))
-        @Expect(blocked.writerCalled, false)
-        @Expect(blockedSender.messages.size, 0)
+            let dry = fixture.config()
+            dry.fullScanIntervalMinutes = 10
+            dry.autoReply = true
+            dry.dryRun = true
+            dry.writebackScope.allowedRepos = ["Cangjie/community"]
+            let blockedSender = FakeMaintainerEmailSender()
+            let blocked = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"token=secret\",\"safety\":\"approved\"}",
+                GcmRuntime(dry, writer: FakeCommentWriter(), maintainerContextStore: store, emailSender: blockedSender))
+            @Expect(blocked.writerCalled, false)
+            @Expect(blockedSender.messages.size, 0)
 
-        let failedSender = FakeMaintainerEmailSender()
-        failedSender.nextResult = MaintainerEmailSendResult("send_failed", retryable: true, sentCount: 0, failedCount: 2,
-            diagnostic: "smtp_auth_failed")
-        let failedRuntime = GcmRuntime(config, writer: FakeCommentWriter(), maintainerContextStore: store,
-            emailSender: failedSender)
-        let failed = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft 2\",\"safety\":\"approved\"}",
-            failedRuntime)
-        @Expect(failed.posted, true)
-        @Expect(failed.emailNotificationStatus, "send_failed")
-        @Expect(failed.emailRetryable, true)
-        let failedAudit = failedRuntime.state.audit[failedRuntime.state.audit.size - 1]
-        @Expect(failedAudit.emailNotificationStatus, "send_failed")
-        @Expect(failedAudit.emailSentCount, 0)
-        @Expect(failedAudit.emailFailedCount, 2)
-        @Expect(failedAudit.emailRetryable, true)
-        @Expect(failedAudit.emailDiagnostic.contains("smtp_auth_failed"), true)
-        @Expect(failedAudit.emailDiagnostic.contains("secret"), false)
-        let failedStateJson = stateToJson(failedRuntime.state).toJsonString()
-        @Expect(failedStateJson.contains("\"emailNotificationStatus\""), true)
-        @Expect(failedStateJson.contains("\"send_failed\""), true)
-        @Expect(failedStateJson.contains("\"emailFailedCount\""), true)
-        @Expect(failedStateJson.contains("secret"), false)
-        let auditStatePath = tempConfigPath("gcm-email-audit-state")
-        let auditStore = StateStore(auditStatePath)
-        @Expect(auditStore.save(failedRuntime.state), true)
-        let reloadedAuditState = auditStore.load()
-        let reloadedAudit = reloadedAuditState.audit[reloadedAuditState.audit.size - 1]
-        @Expect(reloadedAudit.emailNotificationStatus, "send_failed")
-        @Expect(reloadedAudit.emailFailedCount, 2)
-        @Expect(reloadedAudit.emailRetryable, true)
-        @Expect(reloadedAudit.emailDiagnostic.contains("smtp_auth_failed"), true)
-        if (exists(Path(auditStatePath))) { remove(Path(auditStatePath)) }
+            let failedSender = FakeMaintainerEmailSender()
+            failedSender.nextResult = MaintainerEmailSendResult("send_failed", retryable: true, sentCount: 0, failedCount: 2,
+                diagnostic: "smtp_auth_failed")
+            let failedRuntime = GcmRuntime(config, writer: FakeCommentWriter(), maintainerContextStore: store,
+                emailSender: failedSender)
+            let failed = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft 2\",\"safety\":\"approved\"}",
+                failedRuntime)
+            @Expect(failed.posted, true)
+            @Expect(failed.emailNotificationStatus, "send_failed")
+            @Expect(failed.emailRetryable, true)
+            let failedAudit = failedRuntime.state.audit[failedRuntime.state.audit.size - 1]
+            @Expect(failedAudit.emailNotificationStatus, "send_failed")
+            @Expect(failedAudit.emailSentCount, 0)
+            @Expect(failedAudit.emailFailedCount, 2)
+            @Expect(failedAudit.emailRetryable, true)
+            @Expect(failedAudit.emailDiagnostic.contains("smtp_auth_failed"), true)
+            @Expect(failedAudit.emailDiagnostic.contains("secret"), false)
+            let failedStateJson = stateToJson(failedRuntime.state).toJsonString()
+            @Expect(failedStateJson.contains("\"emailNotificationStatus\""), true)
+            @Expect(failedStateJson.contains("\"send_failed\""), true)
+            @Expect(failedStateJson.contains("\"emailFailedCount\""), true)
+            @Expect(failedStateJson.contains("secret"), false)
+            let auditStatePath = fixture.root.join("email-audit-state.json").toString()
+            let auditStore = StateStore(auditStatePath)
+            @Expect(auditStore.save(failedRuntime.state), true)
+            let reloadedAuditState = auditStore.load()
+            let reloadedAudit = reloadedAuditState.audit[reloadedAuditState.audit.size - 1]
+            @Expect(reloadedAudit.emailNotificationStatus, "send_failed")
+            @Expect(reloadedAudit.emailFailedCount, 2)
+            @Expect(reloadedAudit.emailRetryable, true)
+            @Expect(reloadedAudit.emailDiagnostic.contains("smtp_auth_failed"), true)
+            if (exists(Path(auditStatePath))) { remove(Path(auditStatePath)) }
 
-        let missingEnvSender = SmtpMaintainerEmailSender(config.maintainerNotificationEmail,
-            transport: FakeSmtpTransport())
-        let missing = missingEnvSender.send(
-            MaintainerEmailMessage(["alice@example.com"], "subject", "body", repo: "Cangjie/community", kind: "pr",
-                number: "8", url: "https://gitcode.com/Cangjie/community/pulls/8",
-                replyUrl: "https://gitcode.com/Cangjie/community/pulls/8#note_1"))
-        @Expect(missing.status, "send_failed")
-        @Expect(missing.retryable, false)
-        @Expect(missingEnvSender.connectCount, 0)
+            let missingEnvSender = SmtpMaintainerEmailSender(config.maintainerNotificationEmail,
+                transport: FakeSmtpTransport())
+            let missing = missingEnvSender.send(
+                MaintainerEmailMessage(["alice@example.com"], "subject", "body", repo: "Cangjie/community", kind: "pr",
+                    number: "8", url: "https://gitcode.com/Cangjie/community/pulls/8",
+                    replyUrl: "https://gitcode.com/Cangjie/community/pulls/8#note_1"))
+            @Expect(missing.status, "send_failed")
+            @Expect(missing.retryable, false)
+            @Expect(missingEnvSender.connectCount, 0)
 
-        let disabledLookup = defaultConfig()
-        disabledLookup.fullScanIntervalMinutes = 10
-        disabledLookup.autoReply = true
-        disabledLookup.dryRun = false
-        disabledLookup.writebackScope.allowedRepos = ["Cangjie/community"]
-        disabledLookup.maintainerNotificationEmail = MaintainerNotificationEmailConfig(
-            enabled: true,
-            userLookup: MaintainerUserEmailLookupConfig(enabled: false),
-            smtp: MaintainerSmtpConfig("smtp.example.test", 465, "ssl", "bot@example.com", "GCM_FAKE_SMTP_PASSWORD"),
-            from: "bot@example.com"
-        )
-        let disabledStore = GcmMaintainerContextStore()
-        @Expect(disabledStore.put(GcmMaintainerContext("event-disabled-lookup", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], contextSource: "store")).ok, true)
-        let disabledSender = FakeMaintainerEmailSender()
-        let disabled = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-disabled-lookup\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
-            GcmRuntime(disabledLookup, writer: FakeCommentWriter(), maintainerContextStore: disabledStore,
-                emailSender: disabledSender))
-        @Expect(disabled.posted, true)
-        @Expect(disabled.emailNotificationStatus, "email_unavailable")
-        @Expect(disabledSender.messages.size, 0)
+            let disabledLookup = fixture.config()
+            disabledLookup.fullScanIntervalMinutes = 10
+            disabledLookup.autoReply = true
+            disabledLookup.dryRun = false
+            disabledLookup.writebackScope.allowedRepos = ["Cangjie/community"]
+            disabledLookup.maintainerNotificationEmail = MaintainerNotificationEmailConfig(
+                enabled: true,
+                userLookup: MaintainerUserEmailLookupConfig(enabled: false),
+                smtp: MaintainerSmtpConfig("smtp.example.test", 465, "ssl", "bot@example.com", "GCM_FAKE_SMTP_PASSWORD"),
+                from: "bot@example.com"
+            )
+            let disabledStore = GcmMaintainerContextStore()
+            @Expect(disabledStore.put(GcmMaintainerContext("event-disabled-lookup", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], contextSource: "store")).ok, true)
+            let disabledSender = FakeMaintainerEmailSender()
+            let disabled = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-disabled-lookup\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
+                GcmRuntime(disabledLookup, writer: FakeCommentWriter(), maintainerContextStore: disabledStore,
+                    emailSender: disabledSender))
+            @Expect(disabled.posted, true)
+            @Expect(disabled.emailNotificationStatus, "email_unavailable")
+            @Expect(disabledSender.messages.size, 0)
 
-        let dynamic = defaultConfig()
-        dynamic.fullScanIntervalMinutes = 10
-        dynamic.autoReply = true
-        dynamic.dryRun = false
-        dynamic.writebackScope.allowedRepos = ["Cangjie/community"]
-        dynamic.maintainerNotificationEmail = MaintainerNotificationEmailConfig(
-            enabled: true,
-            smtp: MaintainerSmtpConfig("smtp.example.test", 465, "ssl", "bot@example.com", "GCM_FAKE_SMTP_PASSWORD"),
-            from: "bot@example.com",
-            allowedDomains: ["example.com"]
-        )
-        let dynamicStore = GcmMaintainerContextStore()
-        @Expect(dynamicStore.put(GcmMaintainerContext("event-dynamic-mail", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], contextSource: "store")).ok, true)
-        let dynamicHttp = FakeHttpSender()
-        dynamicHttp.enqueue(HttpResponseSpec(200, body: "{\"email\":\"Alice@Example.com\"}"))
-        let dynamicEmailSender = FakeMaintainerEmailSender()
-        let dynamicRuntime = GcmRuntime(
-            dynamic,
-            writer: FakeCommentWriter(),
-            maintainerContextStore: dynamicStore,
-            maintainerEmailLookupCache: MaintainerEmailLookupCache(),
-            emailSender: dynamicEmailSender,
-            gitCode: Some<GitCodeHttpTransport>(
-                GitCodeHttpTransport(GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5"), sender: dynamicHttp))
-        )
-        let dynamicSent = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-dynamic-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
-            dynamicRuntime)
-        @Expect(dynamicSent.posted, true)
-        @Expect(dynamicSent.emailNotificationStatus, "sent")
-        @Expect(dynamicSent.emailSentCount, 1)
-        @Expect(dynamicEmailSender.messages[0].recipients[0], "alice@example.com")
-        @Expect(dynamicHttp.requests[0].url, "https://mock.gitcode.test/api/v5/users/alice")
-
-        let storedEmailHttp = FakeHttpSender()
-        let storedEmailStore = GcmMaintainerContextStore()
-        @Expect(storedEmailStore.put(GcmMaintainerContext("event-stored-email", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], teamLeaderEmails: ["alice@example.com"], contextSource: "store")).ok, true)
-        let storedEmailSender = FakeMaintainerEmailSender()
-        let storedEmail = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-stored-email\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
-            GcmRuntime(dynamic, writer: FakeCommentWriter(), maintainerContextStore: storedEmailStore,
-                emailSender: storedEmailSender,
+            let dynamic = fixture.config()
+            dynamic.fullScanIntervalMinutes = 10
+            dynamic.autoReply = true
+            dynamic.dryRun = false
+            dynamic.writebackScope.allowedRepos = ["Cangjie/community"]
+            dynamic.maintainerNotificationEmail = MaintainerNotificationEmailConfig(
+                enabled: true,
+                smtp: MaintainerSmtpConfig("smtp.example.test", 465, "ssl", "bot@example.com", "GCM_FAKE_SMTP_PASSWORD"),
+                from: "bot@example.com",
+                allowedDomains: ["example.com"]
+            )
+            let dynamicStore = GcmMaintainerContextStore()
+            @Expect(dynamicStore.put(GcmMaintainerContext("event-dynamic-mail", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], contextSource: "store")).ok, true)
+            let dynamicHttp = FakeHttpSender()
+            dynamicHttp.enqueue(HttpResponseSpec(200, body: "{\"email\":\"Alice@Example.com\"}"))
+            let dynamicEmailSender = FakeMaintainerEmailSender()
+            let dynamicRuntime = GcmRuntime(
+                dynamic,
+                writer: FakeCommentWriter(),
+                maintainerContextStore: dynamicStore,
+                maintainerEmailLookupCache: MaintainerEmailLookupCache(),
+                emailSender: dynamicEmailSender,
                 gitCode: Some<GitCodeHttpTransport>(
-                    GitCodeHttpTransport(GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5"),
-                        sender: storedEmailHttp))))
-        @Expect(storedEmail.emailNotificationStatus, "sent")
-        @Expect(storedEmailHttp.requests.size, 0)
+                    GitCodeHttpTransport(GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5"), sender: dynamicHttp))
+            )
+            let dynamicSent = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-dynamic-mail\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
+                dynamicRuntime)
+            @Expect(dynamicSent.posted, true)
+            @Expect(dynamicSent.emailNotificationStatus, "sent")
+            @Expect(dynamicSent.emailSentCount, 1)
+            @Expect(dynamicEmailSender.messages[0].recipients[0], "alice@example.com")
+            @Expect(dynamicHttp.requests[0].url, "https://mock.gitcode.test/api/v5/users/alice")
 
-        let unavailableHttp = FakeHttpSender()
-        unavailableHttp.enqueue(HttpResponseSpec(404, body: "{\"message\":\"not found\"}"))
-        let unavailableStore = GcmMaintainerContextStore()
-        @Expect(unavailableStore.put(GcmMaintainerContext("event-api-missing", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@missing"], contextSource: "store")).ok, true)
-        let unavailableSender = FakeMaintainerEmailSender()
-        let unavailable = handleGcmWritebackApplyResult(
-            "{\"eventId\":\"event-api-missing\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
-            GcmRuntime(dynamic, writer: FakeCommentWriter(), maintainerContextStore: unavailableStore,
-                emailSender: unavailableSender,
-                gitCode: Some<GitCodeHttpTransport>(
-                    GitCodeHttpTransport(GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5"),
-                        sender: unavailableHttp))))
-        @Expect(unavailable.posted, true)
-        @Expect(unavailable.emailNotificationStatus, "email_unavailable")
-        @Expect(unavailableSender.messages.size, 0)
+            let storedEmailHttp = FakeHttpSender()
+            let storedEmailStore = GcmMaintainerContextStore()
+            @Expect(storedEmailStore.put(GcmMaintainerContext("event-stored-email", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@alice"], teamLeaderEmails: ["alice@example.com"], contextSource: "store")).ok, true)
+            let storedEmailSender = FakeMaintainerEmailSender()
+            let storedEmail = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-stored-email\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
+                GcmRuntime(dynamic, writer: FakeCommentWriter(), maintainerContextStore: storedEmailStore,
+                    emailSender: storedEmailSender,
+                    gitCode: Some<GitCodeHttpTransport>(
+                        GitCodeHttpTransport(GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5"),
+                            sender: storedEmailHttp))))
+            @Expect(storedEmail.emailNotificationStatus, "sent")
+            @Expect(storedEmailHttp.requests.size, 0)
+
+            let unavailableHttp = FakeHttpSender()
+            unavailableHttp.enqueue(HttpResponseSpec(404, body: "{\"message\":\"not found\"}"))
+            let unavailableStore = GcmMaintainerContextStore()
+            @Expect(unavailableStore.put(GcmMaintainerContext("event-api-missing", "Cangjie/community", "pr", "8", teamLeaderMentions: ["@missing"], contextSource: "store")).ok, true)
+            let unavailableSender = FakeMaintainerEmailSender()
+            let unavailable = handleGcmWritebackApplyResult(
+                "{\"eventId\":\"event-api-missing\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"safe draft\",\"safety\":\"approved\"}",
+                GcmRuntime(dynamic, writer: FakeCommentWriter(), maintainerContextStore: unavailableStore,
+                    emailSender: unavailableSender,
+                    gitCode: Some<GitCodeHttpTransport>(
+                        GitCodeHttpTransport(GitCodeApiClient(baseUrl: "https://mock.gitcode.test/api/v5"),
+                            sender: unavailableHttp))))
+            @Expect(unavailable.posted, true)
+            @Expect(unavailable.emailNotificationStatus, "email_unavailable")
+            @Expect(unavailableSender.messages.size, 0)
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
@@ -2377,186 +2414,201 @@ public class GitCodeMonitorPluginRuntimeTest {
 
     @TestCase
     public func writebackApplyResultCoversGeneratedReplyV1GatesAndStructuredResponse(): Unit {
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedRepos = ["Cangjie/community"]
-        let writer = FakeCommentWriter()
-        let runtime = GcmRuntime(config, writer: writer)
-        let payload = "{" +
-            "\"contractVersion\":\"gcm-metis-gitcode-review-v1\"," +
-            "\"generatedReply\":{\"eventId\":\"e-generated\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"初步看没有发现阻塞问题。\",\"safety\":\"approved\",\"needsHumanReview\":false}," +
-            "\"reviewRequest\":{\"maintainers\":{\"teamLeaders\":[\"@alice\"],\"codeowners\":[{\"mention\":\"@carol\"},{\"mention\":\"@alice\"}]}}" +
-            "}"
-        let applied = handleGcmWritebackApplyResult(payload, runtime)
-        @Expect(applied.ok, true)
-        @Expect(applied.writerCalled, true)
-        @Expect(applied.posted, true)
-        @Expect(applied.maintainerMentionAppended, true)
-        @Expect(applied.teamLeaderCount, 1)
-        @Expect(applied.codeownerCount, 2)
-        @Expect(writer.written[0].contains("@alice，@carol"), true)
-        @Expect(writer.written[0].contains("auto-reply"), false)
-        @Expect(writer.written[0].contains("gitcodemonitor"), false)
-        @Expect(writer.written[0].contains("<!--"), false)
+        let fixture = GcmIsolatedTestConfigFixture("writebackApplyResultCoversGeneratedReplyV1GatesAndStructuredResponse")
+        try {
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedRepos = ["Cangjie/community"]
+            let writer = FakeCommentWriter()
+            let runtime = GcmRuntime(config, writer: writer)
+            let payload = "{" +
+                "\"contractVersion\":\"gcm-metis-gitcode-review-v1\"," +
+                "\"generatedReply\":{\"eventId\":\"e-generated\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"初步看没有发现阻塞问题。\",\"safety\":\"approved\",\"needsHumanReview\":false}," +
+                "\"reviewRequest\":{\"maintainers\":{\"teamLeaders\":[\"@alice\"],\"codeowners\":[{\"mention\":\"@carol\"},{\"mention\":\"@alice\"}]}}" +
+                "}"
+            let applied = handleGcmWritebackApplyResult(payload, runtime)
+            @Expect(applied.ok, true)
+            @Expect(applied.writerCalled, true)
+            @Expect(applied.posted, true)
+            @Expect(applied.maintainerMentionAppended, true)
+            @Expect(applied.teamLeaderCount, 1)
+            @Expect(applied.codeownerCount, 2)
+            @Expect(writer.written[0].contains("@alice，@carol"), true)
+            @Expect(writer.written[0].contains("auto-reply"), false)
+            @Expect(writer.written[0].contains("gitcodemonitor"), false)
+            @Expect(writer.written[0].contains("<!--"), false)
 
-        // DRAFT-M4-U-001
-        let toolJson = handleGcmWritebackApplyResult(
-            payload.replace("初步看没有发现阻塞问题。",
-                "{\\\"tool\\\":\\\"functions._answer_\\\",\\\"reason\\\":\\\"x\\\"}"), GcmRuntime(config))
-        @Expect(toolJson.writerCalled, false)
-        @Expect(toolJson.decision.reason, "draft_invalid_tool_json")
-        // DRAFT-M4-B-001
-        let rawArrayJson = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", "[\\\"x\\\"]"), GcmRuntime(config))
-        @Expect(rawArrayJson.writerCalled, false)
-        @Expect(rawArrayJson.decision.reason, "draft_raw_json")
-        // DRAFT-M4-N-001
-        let rawObjectJson = handleGcmWritebackApplyResult(
-            payload.replace("初步看没有发现阻塞问题。", "{\\\"result\\\":\\\"x\\\"}"), GcmRuntime(config))
-        @Expect(rawObjectJson.writerCalled, false)
-        @Expect(rawObjectJson.decision.reason, "draft_raw_json")
-        // DRAFT-M4-N-002
-        let forbiddenMarker = handleGcmWritebackApplyResult(
-            payload.replace("初步看没有发现阻塞问题。", "auto-reply by gitcodemonitor"), GcmRuntime(config))
-        @Expect(forbiddenMarker.writerCalled, false)
-        @Expect(forbiddenMarker.decision.reason, "draft_forbidden_marker")
+            // DRAFT-M4-U-001
+            let toolJson = handleGcmWritebackApplyResult(
+                payload.replace("初步看没有发现阻塞问题。",
+                    "{\\\"tool\\\":\\\"functions._answer_\\\",\\\"reason\\\":\\\"x\\\"}"), GcmRuntime(config))
+            @Expect(toolJson.writerCalled, false)
+            @Expect(toolJson.decision.reason, "draft_invalid_tool_json")
+            // DRAFT-M4-B-001
+            let rawArrayJson = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", "[\\\"x\\\"]"), GcmRuntime(config))
+            @Expect(rawArrayJson.writerCalled, false)
+            @Expect(rawArrayJson.decision.reason, "draft_raw_json")
+            // DRAFT-M4-N-001
+            let rawObjectJson = handleGcmWritebackApplyResult(
+                payload.replace("初步看没有发现阻塞问题。", "{\\\"result\\\":\\\"x\\\"}"), GcmRuntime(config))
+            @Expect(rawObjectJson.writerCalled, false)
+            @Expect(rawObjectJson.decision.reason, "draft_raw_json")
+            // DRAFT-M4-N-002
+            let forbiddenMarker = handleGcmWritebackApplyResult(
+                payload.replace("初步看没有发现阻塞问题。", "auto-reply by gitcodemonitor"), GcmRuntime(config))
+            @Expect(forbiddenMarker.writerCalled, false)
+            @Expect(forbiddenMarker.decision.reason, "draft_forbidden_marker")
 
-        let human = handleGcmWritebackApplyResult(
-            payload.replace("\"needsHumanReview\":false", "\"needsHumanReview\":true"), GcmRuntime(config))
-        @Expect(human.writerCalled, false)
-        @Expect(human.decision.reason, "needs_human_review")
-        let rejected = handleGcmWritebackApplyResult(payload.replace("\"approved\"", "\"rejected\""), GcmRuntime(config))
-        @Expect(rejected.writerCalled, false)
-        @Expect(rejected.decision.reason, "safety_rejected")
-        let secret = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", "token=secret"), GcmRuntime(config))
-        @Expect(secret.writerCalled, false)
-        @Expect(secret.decision.reason, "secret_detected")
-        let localPath = handleGcmWritebackApplyResult(
-            payload.replace("初步看没有发现阻塞问题。", "/Users/alice/project/file.cj"), GcmRuntime(config))
-        @Expect(localPath.writerCalled, false)
-        @Expect(localPath.decision.reason, "local_path_detected")
-        let empty = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", ""), GcmRuntime(config))
-        @Expect(empty.writerCalled, false)
-        @Expect(empty.decision.reason, "draft_empty")
+            let human = handleGcmWritebackApplyResult(
+                payload.replace("\"needsHumanReview\":false", "\"needsHumanReview\":true"), GcmRuntime(config))
+            @Expect(human.writerCalled, false)
+            @Expect(human.decision.reason, "needs_human_review")
+            let rejected = handleGcmWritebackApplyResult(payload.replace("\"approved\"", "\"rejected\""), GcmRuntime(config))
+            @Expect(rejected.writerCalled, false)
+            @Expect(rejected.decision.reason, "safety_rejected")
+            let secret = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", "token=secret"), GcmRuntime(config))
+            @Expect(secret.writerCalled, false)
+            @Expect(secret.decision.reason, "secret_detected")
+            let localPath = handleGcmWritebackApplyResult(
+                payload.replace("初步看没有发现阻塞问题。", "/Users/alice/project/file.cj"), GcmRuntime(config))
+            @Expect(localPath.writerCalled, false)
+            @Expect(localPath.decision.reason, "local_path_detected")
+            let empty = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", ""), GcmRuntime(config))
+            @Expect(empty.writerCalled, false)
+            @Expect(empty.decision.reason, "draft_empty")
 
-        let dry = defaultConfig()
-        dry.fullScanIntervalMinutes = 10
-        dry.autoReply = true
-        dry.dryRun = true
-        dry.writebackScope.allowedRepos = ["Cangjie/community"]
-        @Expect(handleGcmWritebackApplyResult(payload, GcmRuntime(dry)).decision.reason, "dry_run")
-        let disabled = defaultConfig()
-        disabled.fullScanIntervalMinutes = 10
-        disabled.autoReply = false
-        disabled.dryRun = false
-        disabled.writebackScope.allowedRepos = ["Cangjie/community"]
-        @Expect(handleGcmWritebackApplyResult(payload, GcmRuntime(disabled)).decision.reason, "auto_reply_disabled")
+            let dry = fixture.config()
+            dry.fullScanIntervalMinutes = 10
+            dry.autoReply = true
+            dry.dryRun = true
+            dry.writebackScope.allowedRepos = ["Cangjie/community"]
+            @Expect(handleGcmWritebackApplyResult(payload, GcmRuntime(dry)).decision.reason, "dry_run")
+            let disabled = fixture.config()
+            disabled.fullScanIntervalMinutes = 10
+            disabled.autoReply = false
+            disabled.dryRun = false
+            disabled.writebackScope.allowedRepos = ["Cangjie/community"]
+            @Expect(handleGcmWritebackApplyResult(payload, GcmRuntime(disabled)).decision.reason, "auto_reply_disabled")
 
-        let apiWriter = FakeCommentWriter()
-        apiWriter.nextStatus = "gitcode_api_forbidden"
-        let apiRuntime = GcmRuntime(config, writer: apiWriter)
-        let forbidden = handleGcmWritebackApplyResult(payload, apiRuntime)
-        @Expect(forbidden.writerCalled, true)
-        @Expect(forbidden.posted, false)
-        @Expect(forbidden.decision.reason, "gitcode_api_forbidden")
-        @Expect(forbidden.retryable, false)
+            let apiWriter = FakeCommentWriter()
+            apiWriter.nextStatus = "gitcode_api_forbidden"
+            let apiRuntime = GcmRuntime(config, writer: apiWriter)
+            let forbidden = handleGcmWritebackApplyResult(payload, apiRuntime)
+            @Expect(forbidden.writerCalled, true)
+            @Expect(forbidden.posted, false)
+            @Expect(forbidden.decision.reason, "gitcode_api_forbidden")
+            @Expect(forbidden.retryable, false)
 
-        let big = StringBuilder()
-        for (_ in 0..33000) { big.append("x") }
-        let tooLarge = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", big.toString()), GcmRuntime(config))
-        @Expect(tooLarge.writerCalled, false)
-        @Expect(tooLarge.decision.reason, "draft_too_large")
-        let malformed = handleGcmWritebackApplyResult("{not-json", GcmRuntime(config))
-        @Expect(malformed.ok, false)
-        @Expect(malformed.writerCalled, false)
-        @Expect(malformed.decision.reason, "invalid_payload")
+            let big = StringBuilder()
+            for (_ in 0..33000) { big.append("x") }
+            let tooLarge = handleGcmWritebackApplyResult(payload.replace("初步看没有发现阻塞问题。", big.toString()), GcmRuntime(config))
+            @Expect(tooLarge.writerCalled, false)
+            @Expect(tooLarge.decision.reason, "draft_too_large")
+            let malformed = handleGcmWritebackApplyResult("{not-json", GcmRuntime(config))
+            @Expect(malformed.ok, false)
+            @Expect(malformed.writerCalled, false)
+            @Expect(malformed.decision.reason, "invalid_payload")
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
     public func draftE2E003GeneratedReplyToolJsonBypassMetisDoesNotCallWriter(): Unit {
-        // DRAFT-E2E-003.
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedRepos = ["Cangjie/community"]
-        let writer = FakeCommentWriter()
-        let runtime = GcmRuntime(config, writer: writer)
-        let badPayload = "{" +
-            "\"contractVersion\":\"gcm-metis-gitcode-review-v1\"," +
-            "\"generatedReply\":{\"eventId\":\"draft-e2e-003\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"{\\\"tool\\\":\\\"functions._answer_\\\",\\\"reason\\\":\\\"当前任务只需要输出中文回复草稿\\\"}\",\"safety\":\"approved\",\"needsHumanReview\":false}" +
-            "}"
-        let blocked = handleGcmWritebackApplyResult(badPayload, runtime)
-        @Expect(blocked.ok, true)
-        @Expect(blocked.writerCalled, false)
-        @Expect(blocked.posted, false)
-        @Expect(blocked.decision.allowed, false)
-        @Expect(blocked.decision.reason, "draft_invalid_tool_json")
-        @Expect(writer.written.size, 0)
+        let fixture = GcmIsolatedTestConfigFixture("draftE2E003GeneratedReplyToolJsonBypassMetisDoesNotCallWriter")
+        try {
+            // DRAFT-E2E-003.
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedRepos = ["Cangjie/community"]
+            let writer = FakeCommentWriter()
+            let runtime = GcmRuntime(config, writer: writer)
+            let badPayload = "{" +
+                "\"contractVersion\":\"gcm-metis-gitcode-review-v1\"," +
+                "\"generatedReply\":{\"eventId\":\"draft-e2e-003\",\"repo\":\"Cangjie/community\",\"kind\":\"pr\",\"number\":\"8\",\"url\":\"https://gitcode.com/Cangjie/community/pulls/8\",\"draft\":\"{\\\"tool\\\":\\\"functions._answer_\\\",\\\"reason\\\":\\\"当前任务只需要输出中文回复草稿\\\"}\",\"safety\":\"approved\",\"needsHumanReview\":false}" +
+                "}"
+            let blocked = handleGcmWritebackApplyResult(badPayload, runtime)
+            @Expect(blocked.ok, true)
+            @Expect(blocked.writerCalled, false)
+            @Expect(blocked.posted, false)
+            @Expect(blocked.decision.allowed, false)
+            @Expect(blocked.decision.reason, "draft_invalid_tool_json")
+            @Expect(writer.written.size, 0)
 
-        let safePayload = badPayload.replace(
-            "{\\\"tool\\\":\\\"functions._answer_\\\",\\\"reason\\\":\\\"当前任务只需要输出中文回复草稿\\\"}",
-            "建议补充回归测试。")
-        let posted = handleGcmWritebackApplyResult(safePayload, runtime)
-        @Expect(posted.ok, true)
-        @Expect(posted.writerCalled, true)
-        @Expect(posted.posted, true)
-        @Expect(posted.decision.reason, "posted")
-        @Expect(writer.written.size, 1)
-        @Expect(writer.written[0].contains("建议补充回归测试。"), true)
-        @Expect(writer.written[0].contains("\"tool\""), false)
+            let safePayload = badPayload.replace(
+                "{\\\"tool\\\":\\\"functions._answer_\\\",\\\"reason\\\":\\\"当前任务只需要输出中文回复草稿\\\"}",
+                "建议补充回归测试。")
+            let posted = handleGcmWritebackApplyResult(safePayload, runtime)
+            @Expect(posted.ok, true)
+            @Expect(posted.writerCalled, true)
+            @Expect(posted.posted, true)
+            @Expect(posted.decision.reason, "posted")
+            @Expect(writer.written.size, 1)
+            @Expect(writer.written[0].contains("建议补充回归测试。"), true)
+            @Expect(writer.written[0].contains("\"tool\""), false)
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
     public func writebackResponseFrameAndWebhookDiagnosticsExposeNewCounters(): Unit {
-        let config = defaultConfig()
-        config.fullScanIntervalMinutes = 10
-        config.autoReply = true
-        config.dryRun = false
-        config.writebackScope.allowedOrgs = ["cangjie"]
-        config.writebackScope.allowedRepos = ["Cangjie/compiler"]
-        config.writebackScope.deniedRepos = ["Cangjie/experimental", "Cangjie/playground"]
-        config.repoAllowlist = ["Cangjie/community"]
-        let runtime = RuntimeContainer(config)
-        let state = MonitorState()
-        state.addAudit(AuditRecord("corp", status: "record_only", reason: "corporate_author"))
-        state.addAudit(AuditRecord("accepted", status: "accepted"))
-        state.addAudit(AuditRecord("posted", status: "writeback_posted"))
-        state.addAudit(AuditRecord("skipped", status: "writeback_skipped", reason: "dry_run"))
-        state.addAudit(
-            AuditRecord("mention", status: "maintainer_mention_skipped", reason: "maintainer_mention_unavailable"))
-        let status = handleGcmStatusCapability("{}", GcmRuntime(config, state: state))
-        @Expect(status.summary.contains("recordOnly=1"), true)
-        @Expect(status.summary.contains("accepted=1"), true)
-        @Expect(status.summary.contains("writebackPosted=1"), true)
-        @Expect(status.summary.contains("maintainerMentionSkipped=1"), true)
-        @Expect(status.summary.contains("allowedOrgs=1"), true)
-        @Expect(status.summary.contains("allowedRepos=1"), true)
-        @Expect(status.summary.contains("deniedRepos=2"), true)
-        @Expect(status.summary.contains("legacyRepoAllowlist=1"), true)
+        let fixture = GcmIsolatedTestConfigFixture("writebackResponseFrameAndWebhookDiagnosticsExposeNewCounters")
+        try {
+            let config = fixture.config()
+            config.fullScanIntervalMinutes = 10
+            config.autoReply = true
+            config.dryRun = false
+            config.writebackScope.allowedOrgs = ["cangjie"]
+            config.writebackScope.allowedRepos = ["Cangjie/compiler"]
+            config.writebackScope.deniedRepos = ["Cangjie/experimental", "Cangjie/playground"]
+            config.repoAllowlist = ["Cangjie/community"]
+            let sender = FakeHttpSender()
+            sender.enqueue(HttpResponseSpec(404, body: "{\"message\":\"synthetic maintainer context unavailable\"}"))
+            sender.enqueue(HttpResponseSpec(201, body: "{\"html_url\":\"https://gitcode.example.invalid/comments/1\"}"))
+            let runtime = RuntimeContainer(config, sender: Some<HttpSender>(sender))
+            let state = MonitorState()
+            state.addAudit(AuditRecord("corp", status: "record_only", reason: "corporate_author"))
+            state.addAudit(AuditRecord("accepted", status: "accepted"))
+            state.addAudit(AuditRecord("posted", status: "writeback_posted"))
+            state.addAudit(AuditRecord("skipped", status: "writeback_skipped", reason: "dry_run"))
+            state.addAudit(
+                AuditRecord("mention", status: "maintainer_mention_skipped", reason: "maintainer_mention_unavailable"))
+            let status = handleGcmStatusCapability("{}", GcmRuntime(config, state: state))
+            @Expect(status.summary.contains("recordOnly=1"), true)
+            @Expect(status.summary.contains("accepted=1"), true)
+            @Expect(status.summary.contains("writebackPosted=1"), true)
+            @Expect(status.summary.contains("maintainerMentionSkipped=1"), true)
+            @Expect(status.summary.contains("allowedOrgs=1"), true)
+            @Expect(status.summary.contains("allowedRepos=1"), true)
+            @Expect(status.summary.contains("deniedRepos=2"), true)
+            @Expect(status.summary.contains("legacyRepoAllowlist=1"), true)
 
-        let payload = webhookStatusPayload(config, WebhookQueue(config.webhook.queueDir), state: Some<MonitorState>(state))
-        @Expect(payload.contains("\"recordOnlyCount\":1"), true)
-        @Expect(payload.contains("\"acceptedCount\":1"), true)
-        @Expect(payload.contains("\"writebackPostedCount\":1"), true)
-        @Expect(payload.contains("\"writebackSkippedCount\":1"), true)
-        @Expect(payload.contains("\"maintainerMentionSkippedCount\":1"), true)
-        @Expect(payload.contains("token="), false)
+            let payload = webhookStatusPayload(config, WebhookQueue(config.webhook.queueDir), state: Some<MonitorState>(state))
+            @Expect(payload.contains("\"recordOnlyCount\":1"), true)
+            @Expect(payload.contains("\"acceptedCount\":1"), true)
+            @Expect(payload.contains("\"writebackPostedCount\":1"), true)
+            @Expect(payload.contains("\"writebackSkippedCount\":1"), true)
+            @Expect(payload.contains("\"maintainerMentionSkippedCount\":1"), true)
+            @Expect(payload.contains("token="), false)
 
-        let frame = ServiceFrame(
-            "request",
-            "writeback-frame",
-            GCM_SERVICE_PLUGIN_ID,
-            method: "invokeCapability",
-            capabilityId: "gitcode.writeback.apply_result",
-            correlationId: "corr-writeback",
-            payload: "{\"eventId\":\"e-frame\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe\",\"safety\":\"approved\",\"teamLeaders\":[\"@alice\"]}"
-        )
-        let handled = handleGcmPluginInputLine(encodeServiceFrame(frame).trimAscii(), config, runtime, state)
-        @Expect(handled.frame.payload.contains("\"writerCalled\":true"), true)
-        @Expect(handled.frame.payload.contains("\"maintainerMentionAppended\":true"), true)
-        @Expect(handled.frame.payload.contains("\"teamLeaderCount\":1"), true)
+            let frame = ServiceFrame(
+                "request",
+                "writeback-frame",
+                GCM_SERVICE_PLUGIN_ID,
+                method: "invokeCapability",
+                capabilityId: "gitcode.writeback.apply_result",
+                correlationId: "corr-writeback",
+                payload: "{\"eventId\":\"e-frame\",\"repo\":\"Cangjie/community\",\"kind\":\"issue\",\"number\":\"1\",\"url\":\"https://gitcode.com/Cangjie/community/issues/1\",\"draft\":\"safe\",\"safety\":\"approved\",\"teamLeaders\":[\"@alice\"]}"
+            )
+            let handled = handleGcmPluginInputLine(encodeServiceFrame(frame).trimAscii(), config, runtime, state)
+            @Expect(handled.frame.payload.contains("\"writerCalled\":true"), true)
+            @Expect(handled.frame.payload.contains("\"maintainerMentionAppended\":true"), true)
+            @Expect(handled.frame.payload.contains("\"teamLeaderCount\":1"), true)
+            @Expect(sender.requests.size, 2)
+            @Expect(sender.requests[0].method, "GET")
+            @Expect(sender.requests[1].method, "POST")
+        } finally { fixture.cleanup() }
     }
 
     @TestCase
