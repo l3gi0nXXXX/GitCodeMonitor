@@ -159,9 +159,12 @@ public class WebhookProcessorLoopRuntime {
     public func start(eventWriter!: ?GcmPluginStdioWriter = None<GcmPluginStdioWriter>): Unit {
         synchronized(this.lock) {
             if (this.worker.isSome()) { return }
-            if (!this.config.webhook.enabled || !this.config.webhook.processor.enabled) {
+            if ((!this.config.webhook.enabled || !this.config.webhook.processor.enabled) && !this.pluginStdioMode) {
                 this.processorStatus = "disabled"
                 return
+            }
+            if (this.stopRequested.load() && this.workerSettled) {
+                match (this.queue.sharedHostSender()) { case Some(sender) => sender.resumeSameGeneration(); case None => () }
             }
             this.processorStatus = "running"
             this.stopRequested.store(false)
@@ -184,6 +187,7 @@ public class WebhookProcessorLoopRuntime {
         let started = MonoTime.now()
         let boundedTimeout = max(0, timeoutMs)
         this.stopRequested.store(true)
+        match (this.queue.sharedHostSender()) { case Some(sender) => sender.fence(); case None => () }
         let current = synchronized(this.lock) {
             this.acceptingEffects = false
             this.effectEpoch++
@@ -221,7 +225,7 @@ public class WebhookProcessorLoopRuntime {
         let recoveryAllowed = settled && recoveryBudgetMs > 0
         let recovered = if (recoveryAllowed) {
             try {
-                this.queue.recoverAwaitingHost()
+                this.queue.recoverAwaitingHost(recoverHost: this.queue.sharedHostSender().isNone())
             } catch (e: Exception) {
                 WebhookQueueResult(false, "queue_recovery_failed", diagnostic: redactServicePayload(e.message).rawHash)
             }
@@ -271,11 +275,14 @@ public class WebhookProcessorLoopRuntime {
         } catch (e: Exception) {
             this.recordProcessorLoopException(e)
         }
-        let didWork = result.processed > 0 || result.ignored > 0 || result.retried > 0 || result.deadLettered > 0
+        let didWork = result.sent > 0 || result.processed > 0 || result.ignored > 0 || result.retried > 0 || result.deadLettered > 0
         var sleepMs: Int64 = 0
         if (!result.ok) {
             this.consecutiveWorkBatches = 0
             sleepMs = this.failureSleepMs
+        } else if (result.sent > 0 || result.deferred > 0) {
+            this.consecutiveWorkBatches = 0
+            sleepMs = this.config.webhook.processor.hostSendMinIntervalMs
         } else if (didWork) {
             this.consecutiveWorkBatches++
             if (this.consecutiveWorkBatches >= this.maxConsecutiveWorkBatchesBeforeYield) {
@@ -354,7 +361,12 @@ public class WebhookProcessorLoopRuntime {
                 WebhookProcessorLoopTickResult(this.recordProcessorLoopException(e), this.failureSleepMs)
             }
             if (ticked.sleepMs > 0) {
-                sleep(Duration.millisecond * ticked.sleepMs)
+                match (this.queue.sharedHostSender()) {
+                    case Some(sender) =>
+                        // The persistent predicate also covers stop arriving before the wait begins.
+                        sender.flow.waitForChange(ticked.sleepMs, cancelled: Some<() -> Bool>({ => this.stopRequested.load() }))
+                    case None => sleep(Duration.millisecond * ticked.sleepMs)
+                }
             }
         }
     }

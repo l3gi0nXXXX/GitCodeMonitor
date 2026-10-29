@@ -454,6 +454,19 @@ public class WebhookHttpServerRuntime {
         }
         this.beforeResponseForTest?()
         let response = handleWebhookHealthzRequest()
+        match (this.queue.sharedHostSender()) {
+            case Some(sender) =>
+                let flow = sender.flow.snapshot()
+                ctx.responseBuilder.header("X-Gcm-Host-Window-Count", "${flow.windowCount}")
+                ctx.responseBuilder.header("X-Gcm-Host-Window-Bytes", "${flow.windowBytes}")
+                ctx.responseBuilder.header("X-Gcm-Host-Deferred", "${flow.deferred}")
+                ctx.responseBuilder.header("X-Gcm-Host-Deferred-Reason", flow.lastDeferredReason)
+                ctx.responseBuilder.header("X-Gcm-Host-Pending", "${this.queue.hostPendingCount()}")
+                ctx.responseBuilder.header("X-Gcm-Host-Retry-At-Ms", "${this.queue.hostRetryAtMs()}")
+                ctx.responseBuilder.header("X-Gcm-Host-Paused-Reason", flow.pausedReason)
+                ctx.responseBuilder.header("X-Gcm-Host-Oldest-Unacked-Age-Ms", "${flow.oldestUnackedAgeMs}")
+            case None => ()
+        }
         try {
             this.writeWebhookHttpResponse(ctx, response)
             this.finishHealthzRequest(started, response.statusCode)

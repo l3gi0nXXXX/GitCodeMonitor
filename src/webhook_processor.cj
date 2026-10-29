@@ -20,6 +20,8 @@ public class WebhookBatchResult {
     public let stateSaveDurationMs: Int64
     public let stateSaveBytes: Int64
     public let diagnostic: String
+    public let sent: Int64
+    public let deferred: Int64
 
     public init(
         ok: Bool,
@@ -35,7 +37,9 @@ public class WebhookBatchResult {
         stateSaveStatus!: String = "",
         stateSaveDurationMs!: Int64 = 0,
         stateSaveBytes!: Int64 = 0,
-        diagnostic!: String = ""
+        diagnostic!: String = "",
+        sent!: Int64 = 0,
+        deferred!: Int64 = 0
     ) {
         this.ok = ok
         this.status = status
@@ -51,6 +55,8 @@ public class WebhookBatchResult {
         this.stateSaveDurationMs = stateSaveDurationMs
         this.stateSaveBytes = stateSaveBytes
         this.diagnostic = diagnostic
+        this.sent = sent
+        this.deferred = deferred
     }
 }
 
@@ -91,12 +97,17 @@ public func processWebhookBatch(
     effectRelease!: ?(Int64) -> Unit = None<(Int64) -> Unit>,
     beforeExternalEffectForTest!: ?() -> Unit = None<() -> Unit>
 ): WebhookBatchResult {
-    if (!config.webhook.processor.enabled) {
+    if (!config.webhook.processor.enabled && (!pluginStdioMode || eventWriter.isNone())) {
         return WebhookBatchResult(true, "processor_disabled")
     }
     let limit = if (maxItems <= 0) { config.webhook.processor.maxBatchSize } else { maxItems }
     let beforeVersion = state.version()
-    let claimed = queue.claim(nowMs, limit)
+    let sender = match (eventWriter) {
+        case Some(writer) => Some<GcmHostEventSender>(writer.ensureHostSender(queue, config.webhook.processor))
+        case None => None<GcmHostEventSender>
+    }
+    let claimLimit = match (sender) { case Some(value) => min(limit, value.availableSlots()); case None => limit }
+    let claimed = queue.claim(nowMs, claimLimit, hostFramesOnly: pluginStdioMode && (!config.webhook.enabled || !config.webhook.processor.enabled))
     if (claimed.size == 0) {
         let skipped = runtime.store.markSaveSkipped("skipped_unchanged", "empty_queue")
         return WebhookBatchResult(
@@ -115,72 +126,21 @@ public func processWebhookBatch(
     var ignored: Int64 = 0
     var retried: Int64 = 0
     var dead: Int64 = 0
+    var sent: Int64 = 0
+    var deferred: Int64 = 0
     var queueTransitionFailed = false
     var queueTransitionDiagnostic = ""
     for (delivery in claimed) {
         if (!delivery.hostFramePath.isEmpty()) {
-            let expectedFramePath = Path(queue.queueDir).join("host-frame").join("${sanitizeDeliveryIdForPath(delivery.deliveryId)}.jsonl").toString()
-            let savedFrame = try {
-                if (delivery.hostFramePath != expectedFramePath) {
-                    ServiceFrameDecodeResult(false, errorKind: "host_frame_path_invalid")
-                } else {
-                    decodeServiceFrame(String.fromUtf8(File.readFrom(Path(expectedFramePath))))
-                }
-            } catch (_: Exception) {
-                ServiceFrameDecodeResult(false, errorKind: "host_frame_unreadable")
-            }
-            if (!savedFrame.ok || savedFrame.frame.method != "emitCapabilityEvent" || savedFrame.frame.capabilityId != "gitcode.event.accepted") {
-                let transition = queue.markDeadLetter(delivery.deliveryId, if (savedFrame.errorKind.isEmpty()) { "host_frame_invalid" } else { savedFrame.errorKind })
-                if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) { dead++ } else {
-                    queueTransitionFailed = true
-                    queueTransitionDiagnostic = transition.status
-                }
-                continue
-            }
-            let savedPayload = try { JsonValue.fromStr(savedFrame.frame.payload).asObject() } catch (_: Exception) { JsonValue.fromStr("{}").asObject() }
-            let eventId = firstJsonString(savedPayload, ["eventId"])
-            let savedDeliveryId = firstJsonString(savedPayload, ["deliveryId"])
-            if (eventId.isEmpty() || savedDeliveryId != delivery.deliveryId) {
-                let transition = queue.markDeadLetter(delivery.deliveryId, "host_frame_invalid")
-                if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) { dead++ } else {
-                    queueTransitionFailed = true
-                    queueTransitionDiagnostic = transition.status
-                }
-                continue
-            }
-            let attemptToken = "${sanitizeDeliveryIdForPath(delivery.deliveryId)}:${delivery.receivedAtMs}:${eventId}:${delivery.admissionAttempt + 1}"
-            if (attemptToken.size > 512) {
-                let transition = queue.markDeadLetter(delivery.deliveryId, "host_identity_too_large")
-                if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) { dead++ } else {
-                    queueTransitionFailed = true
-                    queueTransitionDiagnostic = transition.status
-                }
-                continue
-            }
-            savedPayload.put("attemptToken", JsonString(attemptToken))
-            let retryFrame = ServiceFrame(
-                savedFrame.frame.frameType,
-                attemptToken,
-                savedFrame.frame.serviceId,
-                method: savedFrame.frame.method,
-                capabilityId: savedFrame.frame.capabilityId,
-                correlationId: attemptToken,
-                payload: savedPayload.toJsonString()
-            )
-            let transition = queue.markAwaitingHost(delivery.deliveryId, eventId, attemptToken, encodeServiceFrame(retryFrame))
-            if (!recordWebhookQueueTransition("markAwaitingHost", delivery.deliveryId, transition)) {
-                queueTransitionFailed = true
-                queueTransitionDiagnostic = transition.status
-                continue
-            }
-            match (eventWriter) {
-                case Some(writer) => writer.writeFrame(retryFrame)
+            match (sender) {
+                case Some(value) =>
+                    let emitted = value.resumePending(delivery.deliveryId, nowMs: nowMs)
+                    if (emitted.sent) { sent++ } else { deferred++ }
+                    if (!emitted.ok) { queueTransitionFailed = true; queueTransitionDiagnostic = emitted.status }
                 case None =>
-                    let retry = queue.markHostRetry(delivery.deliveryId, eventId, attemptToken, "host_writer_unavailable", nowMs + 1000)
-                    if (recordWebhookQueueTransition("markHostRetry", delivery.deliveryId, retry)) { retried++ } else {
-                        queueTransitionFailed = true
-                        queueTransitionDiagnostic = retry.status
-                    }
+                    let retry = queue.deferPreparedHostFrame(delivery.deliveryId, "host_writer_unavailable", nowMs + 1000)
+                    if (!retry.ok) { queueTransitionFailed = true; queueTransitionDiagnostic = retry.status }
+                    deferred++
             }
             continue
         }
@@ -355,93 +315,53 @@ public func processWebhookBatch(
             }
             continue
         }
+        // Persist the host handoff before processRuntimeEvent marks this event seen.
+        // Ignored and duplicate events retain their original no-host-delivery semantics.
+        var hostPrepared = false
+        let needsHost = sender.isSome() && !state.hasSeen(parsed.event.id) && !filterEventWithConfig(config, parsed.event).ignored
+        if (needsHost) {
+            let permit = acquireWebhookExternalEffectPermit(effectAcquire, effectValid, effectRelease)
+            if (!permit.acquired) {
+                let _ = queue.markRetry(delivery.deliveryId, "shutdown_fenced", nowMs + 1000)
+                retried++
+                continue
+            }
+            try {
+                beforeExternalEffectForTest?()
+                if (!permit.isValid()) {
+                    let _ = queue.markRetry(delivery.deliveryId, "shutdown_fenced", nowMs + 1000)
+                    retried++
+                    continue
+                }
+                let discussionContext = if (!scanEventCommentId(parsed.event).isEmpty()) {
+                    Some<GitCodeDiscussionContext>(fetchGitCodeDiscussionContext(runtime.gitCode, parsed.event, envelope: parsed.envelope))
+                } else { None<GitCodeDiscussionContext> }
+                let maintainerContext = resolveGcmMaintainerContext(runtime.gitCode, parsed.event, emailConfig: config.maintainerNotificationEmail, emailCache: runtime.maintainerEmailLookupCache)
+                let _ = runtime.maintainerContextStore.put(maintainerContext)
+                let frame = gcmAcceptedScanEventFrame("webhook-${sanitizeDeliveryIdForPath(delivery.deliveryId)}", parsed.event,
+                    discussionContext: discussionContext, maintainerContext: Some<GcmMaintainerContext>(maintainerContext),
+                    deliveryId: delivery.deliveryId, attemptToken: "prepared")
+                let emitted = sender.getOrThrow().stageAndTrySend(delivery.deliveryId, parsed.event.id, frame, nowMs: nowMs)
+                hostPrepared = emitted.prepared
+                if (emitted.sent) { sent++ } else { deferred++ }
+                if (!emitted.ok) { queueTransitionFailed = true; queueTransitionDiagnostic = emitted.status }
+                if (!hostPrepared) {
+                    // No durable handoff exists: do not persist a seen marker or discard the delivery.
+                    let _ = queue.markRetry(delivery.deliveryId, "host_prepare_failed", nowMs + 1000)
+                    retried++
+                    continue
+                }
+            } finally { permit.release() }
+        }
         let result = processRuntimeEvent(config, state, parsed.event, baselineMode: false)
         duplicates += result.duplicateEvents
-        if (result.failedEvents > 0) {
-            let transition = queue.markRetry(delivery.deliveryId, "runtime_failed", nowMs + 60000)
-            if (recordWebhookQueueTransition("markRetry", delivery.deliveryId, transition)) {
-                retried++
-            } else {
-                queueTransitionFailed = true
-                queueTransitionDiagnostic = transition.status
-            }
-        } else {
-            var awaitingHost = false
-            var hostDeliveryRequired = false
-            if (result.newEvents > 0) {
-                match (eventWriter) {
-                    case Some(writer) =>
-                        hostDeliveryRequired = true
-                        let discussionContext = if (!scanEventCommentId(parsed.event).isEmpty()) {
-                            Some<GitCodeDiscussionContext>(fetchGitCodeDiscussionContext(runtime.gitCode, parsed.event, envelope: parsed.envelope))
-                        } else {
-                            None<GitCodeDiscussionContext>
-                        }
-                        let maintainerContext = resolveGcmMaintainerContext(
-                            runtime.gitCode,
-                            parsed.event,
-                            emailConfig: config.maintainerNotificationEmail,
-                            emailCache: runtime.maintainerEmailLookupCache
-                        )
-                        let _ = runtime.maintainerContextStore.put(maintainerContext)
-                        let permit = acquireWebhookExternalEffectPermit(effectAcquire, effectValid, effectRelease)
-                        if (permit.acquired) {
-                            try {
-                                beforeExternalEffectForTest?()
-                                if (permit.isValid()) {
-                                    let attemptToken = "${sanitizeDeliveryIdForPath(delivery.deliveryId)}:${delivery.receivedAtMs}:${parsed.event.id}:${delivery.admissionAttempt + 1}"
-                                    if (attemptToken.size > 512) {
-                                        let transition = queue.markDeadLetter(delivery.deliveryId, "host_identity_too_large")
-                                        if (recordWebhookQueueTransition("markDeadLetter", delivery.deliveryId, transition)) {
-                                            dead++
-                                        } else {
-                                            queueTransitionFailed = true
-                                            queueTransitionDiagnostic = transition.status
-                                        }
-                                        continue
-                                    }
-                                    let frame = gcmAcceptedScanEventFrame(
-                                        "webhook-${sanitizeDeliveryIdForPath(delivery.deliveryId)}",
-                                        parsed.event,
-                                        discussionContext: discussionContext,
-                                        maintainerContext: Some<GcmMaintainerContext>(maintainerContext),
-                                        deliveryId: delivery.deliveryId,
-                                        attemptToken: attemptToken
-                                    )
-                                    let transition = queue.markAwaitingHost(delivery.deliveryId, parsed.event.id, attemptToken, encodeServiceFrame(frame))
-                                    if (recordWebhookQueueTransition("markAwaitingHost", delivery.deliveryId, transition)) {
-                                        writer.writeFrame(frame)
-                                        awaitingHost = true
-                                    } else {
-                                        queueTransitionFailed = true
-                                        queueTransitionDiagnostic = transition.status
-                                    }
-                                }
-                            } finally {
-                                permit.release()
-                            }
-                        }
-                    case None => ()
-                }
-            }
-            if (!awaitingHost && hostDeliveryRequired) {
-                let transition = queue.markRetry(delivery.deliveryId, "host_emit_not_committed", nowMs + 1000)
-                if (recordWebhookQueueTransition("markRetry", delivery.deliveryId, transition)) {
-                    retried++
-                } else {
-                    queueTransitionFailed = true
-                    queueTransitionDiagnostic = transition.status
-                }
-            } else if (!awaitingHost) {
-                let transition = queue.markProcessed(delivery.deliveryId, parsed.event.id)
-                if (recordWebhookQueueTransition("markProcessed", delivery.deliveryId, transition)) {
-                    processed++
-                } else {
-                    queueTransitionFailed = true
-                    queueTransitionDiagnostic = transition.status
-                }
-            }
-        }
+        if (hostPrepared) { continue }
+        let transition = if (result.failedEvents > 0) {
+            queue.markRetry(delivery.deliveryId, "runtime_failed", nowMs + 60000)
+        } else { queue.markProcessed(delivery.deliveryId, parsed.event.id) }
+        if (!recordWebhookQueueTransition("processRuntimeEvent", delivery.deliveryId, transition)) {
+            queueTransitionFailed = true; queueTransitionDiagnostic = transition.status
+        } else if (result.failedEvents > 0) { retried++ } else { processed++ }
     }
     let saveReason = if (claimed.size > 0 && processed > 0 && duplicates == processed && ignored == 0 && retried == 0 && dead == 0) {
         "duplicate_only"
@@ -464,7 +384,9 @@ public func processWebhookBatch(
         stateSaveStatus: saved.status,
         stateSaveDurationMs: saved.durationMs,
         stateSaveBytes: saved.bytes,
-        diagnostic: if (queueTransitionFailed) { queueTransitionDiagnostic } else { saved.diagnostic }
+        diagnostic: if (queueTransitionFailed) { queueTransitionDiagnostic } else { saved.diagnostic },
+        sent: sent,
+        deferred: deferred
     )
 }
 

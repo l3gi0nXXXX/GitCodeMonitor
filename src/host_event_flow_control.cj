@@ -27,29 +27,48 @@ public class GcmHostEventFlowSnapshot {
     public let oldestUnackedAgeMs: Int64
     public let pausedReason: String
     public let generation: Int64
-    public init(count: Int64, bytes: Int64, deferred: Int64, ageMs: Int64, pausedReason: String, generation: Int64) {
+    public let lastDeferredReason: String
+    public init(count: Int64, bytes: Int64, deferred: Int64, ageMs: Int64, pausedReason: String, generation: Int64, lastDeferredReason!: String = "") {
         this.windowCount = count; this.windowBytes = bytes; this.deferred = deferred
         this.oldestUnackedAgeMs = ageMs; this.pausedReason = pausedReason; this.generation = generation
+        this.lastDeferredReason = lastDeferredReason
     }
 }
 
 // This controller owns credits only. Durable transitions and protocol IO belong to the sender.
 public class GcmHostEventFlowController {
     private let lock = Mutex()
+    private let changed: Condition
+    private var revision: Int64 = 0
     private let config: WebhookProcessorConfig
     private let clock: () -> Int64
     private let reservations = HashMap<String, GcmHostEventReservation>()
     private var generation: Int64 = 1
     private var bytes: Int64 = 0
     private var deferred: Int64 = 0
+    private var lastDeferredReason: String = ""
     private var lastSendAtMs: Int64 = -1
 
     public init(config!: WebhookProcessorConfig = WebhookProcessorConfig(), clock!: ?() -> Int64 = None<() -> Int64>) {
         this.config = config
+        synchronized(this.lock) { this.changed = this.lock.condition() }
         let origin = MonoTime.now()
         this.clock = clock ?? { => (MonoTime.now() - origin).toMilliseconds() }
         if (!validateWebhookReceiverConfig(WebhookReceiverConfig(processor: config)).ok) { throw Exception("invalid_config: invalid_host_flow_limits") }
     }
+
+    // Only the worker uses this wait. ACK handling never waits for business credits.
+    public func waitForChange(timeoutMs: Int64, cancelled!: ?() -> Bool = None<() -> Bool>): Unit {
+        synchronized(this.lock) {
+            let observed = this.revision
+            let _ = this.changed.waitUntil({ => this.revision != observed || (cancelled?() ?? false) }, timeout: Duration.millisecond * max(1, timeoutMs))
+        }
+    }
+    public func wake(): Unit {
+        synchronized(this.lock) { this.revision++; this.changed.notifyAll() }
+    }
+
+    public func maxFrameBytes(): Int64 { this.config.maxHostInFlightBytes }
 
     public func availableSlots(): Int64 {
         synchronized(this.lock) {
@@ -72,7 +91,8 @@ public class GcmHostEventFlowController {
                 else if (this.lastSendAtMs >= 0 && now - this.lastSendAtMs < this.config.hostSendMinIntervalMs) { "send_interval" }
                 else { "reserved" }
             let reservation = GcmHostEventReservation(status == "reserved", status, this.generation, deliveryId, attemptToken, encodedBytes, now)
-            if (!reservation.ok) { this.deferred++; return reservation }
+            if (!reservation.ok) { this.deferred++; this.lastDeferredReason = status; return reservation }
+            this.lastDeferredReason = ""
             this.reservations[deliveryId] = reservation
             this.bytes += encodedBytes
             this.lastSendAtMs = now
@@ -87,6 +107,7 @@ public class GcmHostEventFlowController {
                     if (value.attemptToken != token || value.generation != this.generation) { return false }
                     value.admitted = true
                     value.uncertain = false
+                    this.revision++; this.changed.notifyAll()
                     true
                 case None => false
             }
@@ -123,8 +144,20 @@ public class GcmHostEventFlowController {
             expireUnknownLocked(now)
             var age: Int64 = 0
             for ((_, value) in this.reservations) { age = max(age, max(0, now - value.reservedAtMs)) }
-            GcmHostEventFlowSnapshot(this.reservations.size, this.bytes, this.deferred, age, if (hasUncertainLocked()) { "ack_uncertain" } else { "" }, this.generation)
+            GcmHostEventFlowSnapshot(this.reservations.size, this.bytes, this.deferred, age, if (hasUncertainLocked()) { "ack_uncertain" } else { "" }, this.generation, lastDeferredReason: this.lastDeferredReason)
         }
+    }
+
+    // Completion may have been acknowledged before writeFrame/flush returned. Pacing is
+    // process-generation state, so its timestamp survives removal of the reservation.
+    public func recordWriteFinished(generation: Int64): Unit {
+        synchronized(this.lock) {
+            if (generation == this.generation) { this.lastSendAtMs = max(this.lastSendAtMs, this.clock()) }
+        }
+    }
+
+    public func noteDeferred(reason: String): Unit {
+        synchronized(this.lock) { this.deferred++; this.lastDeferredReason = reason }
     }
 
     private func releaseLocked(id: String, token: String, requireAdmission: Bool): Bool {
@@ -133,6 +166,7 @@ public class GcmHostEventFlowController {
                 if (value.attemptToken != token || value.generation != this.generation || (requireAdmission && !value.admitted)) { return false }
                 this.bytes -= value.bytes
                 this.reservations.remove(id)
+                this.revision++; this.changed.notifyAll()
                 true
             case None => false
         }

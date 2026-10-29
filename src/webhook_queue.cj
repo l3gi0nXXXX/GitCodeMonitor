@@ -2,8 +2,9 @@ package gitcodemonitor
 
 import std.collection.*
 import std.env.getProcessId
-import std.fs.{Directory, File, Path, exists, remove, rename}
+import std.fs.{Directory, File, FileInfo, Path, exists, remove, rename}
 import std.sync.*
+import std.time.DateTime
 
 public class WebhookQueueResult {
     public let ok: Bool
@@ -30,6 +31,45 @@ public class WebhookPayloadReadResult {
 public class WebhookQueue {
     public let queueDir: String
     private let enqueueLock = Mutex()
+    private var hostSender: ?GcmHostEventSender = None<GcmHostEventSender>
+    private var cachedPending: Int64 = -1
+    private var nextHostRetryAtMs: Int64 = 0
+    private var nextHostRetryDeliveryId: String = ""
+
+    public func hostPendingCount(): Int64 {
+        synchronized(this.enqueueLock) {
+            if (this.cachedPending < 0) { this.cachedPending = countByStatus("pending") }
+            this.cachedPending
+        }
+    }
+    // Nearest observed pending retry; zero means no currently known future retry.
+    // A single metadata recheck prevents expired/removed records staying visible indefinitely.
+    public func hostRetryAtMs(): Int64 {
+        synchronized(this.enqueueLock) {
+            let delivery = loadFromStatus("pending", this.nextHostRetryDeliveryId)
+            let valid = match (delivery) { case Some(value) => value.nextAttemptAtMs == this.nextHostRetryAtMs; case None => false }
+            if (!valid || this.nextHostRetryAtMs <= DateTime.now().toUnixTimeStamp().toMilliseconds()) { this.nextHostRetryAtMs = 0 }
+            this.nextHostRetryAtMs
+        }
+    }
+    private func pendingAddedLocked(path: String): Unit {
+        if (this.cachedPending < 0) { this.cachedPending = countByStatus("pending") }
+        if (!exists(Path(path))) { this.cachedPending++ }
+    }
+    private func observeRetryLocked(id: String, deadline: Int64): Unit {
+        if (deadline > 0 && (this.nextHostRetryAtMs == 0 || deadline < this.nextHostRetryAtMs)) {
+            this.nextHostRetryAtMs = deadline
+            this.nextHostRetryDeliveryId = id
+        }
+    }
+
+    public func attachHostSender(sender: GcmHostEventSender): Unit {
+        synchronized(this.enqueueLock) { this.hostSender = Some<GcmHostEventSender>(sender) }
+    }
+
+    public func sharedHostSender(): ?GcmHostEventSender {
+        synchronized(this.enqueueLock) { this.hostSender }
+    }
     public init(queueDir: String) {
         this.queueDir = queueDir
     }
@@ -64,15 +104,17 @@ public class WebhookQueue {
                     delivery.nextAttemptAtMs,
                     delivery.sourceIpHash
                 )
+                pendingAddedLocked(statusPath("pending", delivery.deliveryId))
                 File.writeTo(Path(statusPath("pending", delivery.deliveryId)), webhookDeliveryToJson(stored).toJsonString().toArray())
                 WebhookQueueResult(true, "enqueued")
             } catch (e: Exception) {
+                this.cachedPending = -1
                 WebhookQueueResult(false, "queue_unavailable", diagnostic: hashRawPayload(e.message))
             }
         }
     }
 
-    public func claim(nowMs: Int64, maxItems: Int64): Array<GitCodeWebhookDelivery> {
+    public func claim(nowMs: Int64, maxItems: Int64, hostFramesOnly!: Bool = false): Array<GitCodeWebhookDelivery> {
         synchronized(this.enqueueLock) {
             let out = ArrayList<GitCodeWebhookDelivery>()
             if (maxItems <= 0) { return out.toArray() }
@@ -81,11 +123,25 @@ public class WebhookQueue {
                 for (entry in Directory.readFrom(Path(queueDir).join("pending"))) {
                     if (out.size >= maxItems) { break }
                     if (!entry.isRegular() || !entry.name.endsWith(".json")) { continue }
-                    let delivery = webhookDeliveryFromJson(String.fromUtf8(File.readFrom(entry.path)))
-                    if (delivery.nextAttemptAtMs > nowMs) { continue }
+                    let text = try { String.fromUtf8(File.readFrom(entry.path)) } catch (_: Exception) {
+                        rename(entry.path, to: Path(queueDir).join("dead-letter").join(entry.name), overwrite: true)
+                        this.cachedPending = -1
+                        appendGcmRuntimeDiagnostic("host_queue_delivery_invalid", detail: "status=invalid_response_encoding")
+                        continue
+                    }
+                    let delivery = try { webhookDeliveryFromJson(text) } catch (_: Exception) {
+                        rename(entry.path, to: Path(queueDir).join("dead-letter").join(entry.name), overwrite: true)
+                        this.cachedPending = -1
+                        appendGcmRuntimeDiagnostic("host_queue_delivery_invalid", detail: "status=malformed_json")
+                        continue
+                    }
+                    if (this.nextHostRetryAtMs <= nowMs) { this.nextHostRetryAtMs = 0 }
+                    if (delivery.nextAttemptAtMs > nowMs) { observeRetryLocked(delivery.deliveryId, delivery.nextAttemptAtMs) }
+                    if (delivery.nextAttemptAtMs > nowMs || (hostFramesOnly && delivery.hostFramePath.isEmpty())) { continue }
+                    if (this.cachedPending < 0) { this.cachedPending = countByStatus("pending") }
                     let processing = delivery.withStatus("processing")
                     File.writeTo(Path(statusPath("processing", delivery.deliveryId)), webhookDeliveryToJson(processing).toJsonString().toArray())
-                    try { remove(entry.path) } catch (_: Exception) { () }
+                    try { remove(entry.path); this.cachedPending = max(0, this.cachedPending - 1) } catch (_: Exception) { () }
                     out.add(processing)
                 }
             } catch (_: Exception) { () }
@@ -98,22 +154,93 @@ public class WebhookQueue {
     }
 
     public func markRetry(deliveryId: String, errorKind: String, nextAttemptAtMs: Int64): WebhookQueueResult {
-        match (loadFromStatus("processing", deliveryId)) {
-            case Some(delivery) =>
-                try {
-                    let attempts = delivery.attempts + 1
-                    let retry = delivery.withStatus("pending", attempts: attempts, lastError: errorKind, nextAttemptAtMs: nextAttemptAtMs)
-                    File.writeTo(Path(statusPath("pending", deliveryId)), webhookDeliveryToJson(retry).toJsonString().toArray())
+        synchronized(this.enqueueLock) {
+            observeRetryLocked(deliveryId, nextAttemptAtMs)
+            match (loadFromStatus("processing", deliveryId)) {
+                case Some(delivery) =>
                     try {
-                        remove(Path(statusPath("processing", deliveryId)))
+                        let attempts = delivery.attempts + 1
+                        let retry = delivery.withStatus("pending", attempts: attempts, lastError: errorKind, nextAttemptAtMs: nextAttemptAtMs)
+                        pendingAddedLocked(statusPath("pending", deliveryId))
+                        File.writeTo(Path(statusPath("pending", deliveryId)), webhookDeliveryToJson(retry).toJsonString().toArray())
+                        try {
+                            remove(Path(statusPath("processing", deliveryId)))
+                        } catch (e: Exception) {
+                            this.cachedPending = -1
+                            return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+                        }
+                        WebhookQueueResult(true, "retry_scheduled")
                     } catch (e: Exception) {
-                        return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+                        this.cachedPending = -1
+                        WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                     }
-                    WebhookQueueResult(true, "retry_scheduled")
-                } catch (e: Exception) {
-                    WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
-                }
-            case None => WebhookQueueResult(false, "delivery_not_found")
+                case None => WebhookQueueResult(false, "delivery_not_found")
+            }
+        }
+    }
+
+    // A prepared frame survives backpressure without repeating its business effects.
+    public func stageHostEventFrame(deliveryId: String, eventId: String, encodedFrame: Array<Byte>): WebhookQueueResult {
+        let text = try { String.fromUtf8(encodedFrame) } catch (_: Exception) {
+            return WebhookQueueResult(false, "invalid_response_encoding")
+        }
+        let decoded = decodeServiceFrame(text, maxBytes: max(524288, text.size))
+        if (!decoded.ok || decoded.frame.method != "emitCapabilityEvent" || decoded.frame.capabilityId != "gitcode.event.accepted") {
+            return WebhookQueueResult(false, "malformed_host_frame")
+        }
+        synchronized(this.enqueueLock) {
+            try {
+                ensureDirs()
+                if (findStatus(deliveryId) == "awaiting-host" || findStatus(deliveryId) == "processed") { return WebhookQueueResult(true, "already_staged") }
+                let delivery = loadDelivery(deliveryId) ?? GitCodeWebhookDelivery(deliveryId, "internal-scan", "", 0, "", "", "pending", 0, "", 0, "")
+                let framePath = Path(queueDir).join("host-frame").join("${sanitizeDeliveryIdForPath(deliveryId)}.jsonl").toString()
+                writeQueueFileAtomic(framePath, encodedFrame)
+                let prepared = delivery.withStatus("pending", hostFramePath: framePath, hostEventId: eventId, admissionState: "prepared")
+                pendingAddedLocked(statusPath("pending", deliveryId))
+                writeQueueFileAtomic(statusPath("pending", deliveryId), webhookDeliveryToJson(prepared).toJsonString().toArray())
+                let processing = Path(statusPath("processing", deliveryId))
+                if (exists(processing)) { remove(processing) }
+                WebhookQueueResult(true, "host_frame_prepared")
+            } catch (e: Exception) {
+                this.cachedPending = -1
+                WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
+            }
+        }
+    }
+
+    public func claimForHostSend(deliveryId: String, nowMs: Int64): ?GitCodeWebhookDelivery {
+        synchronized(this.enqueueLock) {
+            match (loadFromStatus("pending", deliveryId)) {
+                case Some(delivery) =>
+                    if (delivery.hostFramePath.isEmpty() || delivery.nextAttemptAtMs > nowMs) { return None<GitCodeWebhookDelivery> }
+                    try {
+                        let processing = delivery.withStatus("processing")
+                        writeQueueFileAtomic(statusPath("processing", deliveryId), webhookDeliveryToJson(processing).toJsonString().toArray())
+                        if (this.cachedPending < 0) { this.cachedPending = countByStatus("pending") }
+                        remove(Path(statusPath("pending", deliveryId)))
+                        this.cachedPending = max(0, this.cachedPending - 1)
+                        Some<GitCodeWebhookDelivery>(processing)
+                    } catch (_: Exception) { this.cachedPending = -1; None<GitCodeWebhookDelivery> }
+                case None => None<GitCodeWebhookDelivery>
+            }
+        }
+    }
+
+    public func deferPreparedHostFrame(deliveryId: String, reason: String, nextAttemptAtMs: Int64): WebhookQueueResult {
+        synchronized(this.enqueueLock) {
+            match (loadDelivery(deliveryId)) {
+                case Some(delivery) =>
+                    try {
+                        observeRetryLocked(deliveryId, nextAttemptAtMs)
+                        let pending = delivery.withStatus("pending", lastError: reason, nextAttemptAtMs: nextAttemptAtMs)
+                        pendingAddedLocked(statusPath("pending", deliveryId))
+                        writeQueueFileAtomic(statusPath("pending", deliveryId), webhookDeliveryToJson(pending).toJsonString().toArray())
+                        let processing = Path(statusPath("processing", deliveryId))
+                        if (exists(processing)) { remove(processing) }
+                        WebhookQueueResult(true, "host_send_deferred")
+                    } catch (_: Exception) { this.cachedPending = -1; WebhookQueueResult(false, "queue_transition_failed") }
+                case None => WebhookQueueResult(false, "delivery_not_found")
+            }
         }
     }
 
@@ -139,10 +266,12 @@ public class WebhookQueue {
                         try {
                             remove(Path(statusPath("processing", deliveryId)))
                         } catch (e: Exception) {
+                            this.cachedPending = -1
                             return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                         }
                         WebhookQueueResult(true, "awaiting_host")
                     } catch (e: Exception) {
+                        this.cachedPending = -1
                         WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                     }
                 case None => WebhookQueueResult(false, "delivery_not_found")
@@ -165,6 +294,7 @@ public class WebhookQueue {
                         writeQueueFileAtomic(statusPath("awaiting-host", deliveryId), webhookDeliveryToJson(admitted).toJsonString().toArray())
                         WebhookQueueResult(true, "host_admitted")
                     } catch (e: Exception) {
+                        this.cachedPending = -1
                         WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                     }
                 case None => WebhookQueueResult(false, "stale_admission_ack")
@@ -188,10 +318,12 @@ public class WebhookQueue {
                             remove(Path(statusPath("awaiting-host", deliveryId)))
                             if (!delivery.hostFramePath.isEmpty() && exists(Path(delivery.hostFramePath))) { remove(Path(delivery.hostFramePath)) }
                         } catch (e: Exception) {
+                            this.cachedPending = -1
                             return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                         }
                         WebhookQueueResult(true, "host_completed")
                     } catch (e: Exception) {
+                        this.cachedPending = -1
                         WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                     }
                 case None =>
@@ -212,13 +344,17 @@ public class WebhookQueue {
                         return WebhookQueueResult(false, "stale_admission_ack")
                     }
                     try {
+                        observeRetryLocked(deliveryId, nextAttemptAtMs)
                         let retry = delivery.withStatus("pending", lastError: errorKind, nextAttemptAtMs: nextAttemptAtMs, admissionState: "retry")
+                        pendingAddedLocked(statusPath("pending", deliveryId))
                         writeQueueFileAtomic(statusPath("pending", deliveryId), webhookDeliveryToJson(retry).toJsonString().toArray())
                         try { remove(Path(statusPath("awaiting-host", deliveryId))) } catch (e: Exception) {
+                            this.cachedPending = -1
                             return WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                         }
                         WebhookQueueResult(true, "host_retry_scheduled")
                     } catch (e: Exception) {
+                        this.cachedPending = -1
                         WebhookQueueResult(false, "queue_transition_failed", diagnostic: redactServicePayload(e.message).rawHash)
                     }
                 case None => WebhookQueueResult(false, "stale_admission_ack")
@@ -226,11 +362,12 @@ public class WebhookQueue {
         }
     }
 
-    public func recoverAwaitingHost(): WebhookQueueResult {
+    public func recoverAwaitingHost(recoverHost!: Bool = true): WebhookQueueResult {
         synchronized(this.enqueueLock) {
             ensureDirs()
             try {
                 for (entry in Directory.readFrom(Path(queueDir).join("awaiting-host"))) {
+                    if (!recoverHost) { break }
                     if (!entry.isRegular() || !entry.name.endsWith(".json")) { continue }
                     let delivery = try { webhookDeliveryFromJson(String.fromUtf8(File.readFrom(entry.path))) } catch (_: Exception) {
                         let quarantineId = "corrupt-awaiting-${entry.name}"
@@ -263,8 +400,12 @@ public class WebhookQueue {
                         continue
                     }
                     let frameValid = try {
-                        if (delivery.hostFramePath.isEmpty()) { false } else {
-                            let decoded = decodeServiceFrame(String.fromUtf8(File.readFrom(Path(delivery.hostFramePath))))
+                        let expected = Path(queueDir).join("host-frame").join("${sanitizeDeliveryIdForPath(delivery.deliveryId)}.jsonl").toString()
+                        if (delivery.hostFramePath != expected) { false } else if (FileInfo(Path(expected)).size > ServiceFrameLimits().maxFrameBytes) {
+                            // Keep large prepared frames durable; sender rejects them before reading the body.
+                            true
+                        } else {
+                            let decoded = decodeServiceFrame(String.fromUtf8(File.readFrom(Path(expected))), maxBytes: ServiceFrameLimits().maxFrameBytes)
                             decoded.ok && decoded.frame.method == "emitCapabilityEvent" && decoded.frame.capabilityId == "gitcode.event.accepted"
                         }
                     } catch (_: Exception) { false }
@@ -288,8 +429,10 @@ public class WebhookQueue {
                     writeQueueFileAtomic(statusPath("pending", delivery.deliveryId), webhookDeliveryToJson(recovered).toJsonString().toArray())
                     remove(entry.path)
                 }
+                this.cachedPending = countByStatus("pending")
                 WebhookQueueResult(true, "awaiting_host_recovered")
             } catch (e: Exception) {
+                this.cachedPending = -1
                 WebhookQueueResult(false, "queue_recovery_failed", diagnostic: redactServicePayload(e.message).rawHash)
             }
         }

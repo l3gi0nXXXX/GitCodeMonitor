@@ -215,6 +215,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-completed")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         let runtime = RuntimeContainer(config)
         let state = runtime.store.load()
         let sink = GcmMemoryLineSink()
@@ -238,6 +239,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(decodeServiceFrame(sink.lines[sink.lines.size - 1]).frame.payload.contains("\"summary\""), true)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -245,6 +247,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-accepted-event")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[{\"path\":\"compiler\",\"public\":true}]}"))
@@ -284,6 +287,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(completedPayload.contains("\"samples\""), true)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -291,6 +295,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-baseline-seed")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[{\"path\":\"compiler\",\"public\":true}]}"))
@@ -330,6 +335,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(state.hasSeen("gitcode:cangjie/compiler:issue:11"), true)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -337,6 +343,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-failed")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.nextResponse = HttpResponseSpec(599, body: "transport_error: timeout")
@@ -358,6 +365,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(parseGcmJobEventPayload(failed.frame.capabilityId, failed.frame.payload).status, "failed")
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -365,6 +373,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-bounds")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[{\"path\":\"compiler\",\"public\":true},{\"path\":\"runtime\",\"public\":true}]}"))
@@ -389,6 +398,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(fetchedRuntimeRepo, false)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -396,6 +406,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-max-items")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[{\"path\":\"compiler\",\"public\":true}]}"))
@@ -411,6 +422,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(result.stopReason, "max_items_reached")
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -418,6 +430,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-unbounded-default")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[" +
@@ -449,6 +462,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(result.stopReason, "completed")
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -456,6 +470,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-legacy-duration")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[{\"path\":\"compiler\",\"public\":true}]}"))
@@ -472,6 +487,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(result.stopReason, "completed")
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -479,6 +495,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-report-duplicates")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         let fakeSender = FakeHttpSender()
         fakeSender.enqueue(HttpResponseSpec(200, body: "{\"repos\":[{\"path\":\"compiler\",\"public\":true}]}"))
@@ -502,6 +519,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(result.samplesDuplicate[0].reason, "seen")
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -598,6 +616,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-event-isolation")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         config.orgs = ["cangjie"]
         config.mcpEndpoint = "http://127.0.0.1:8787/mcp"
         let sender = ServicePluginOnlyScanSender()
@@ -626,6 +645,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(mcpCallRequestFound, false)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -633,6 +653,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-cancel")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         let runtime = RuntimeContainer(config)
         let state = runtime.store.load()
         let sink = GcmMemoryLineSink()
@@ -655,6 +676,7 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(sink.lines[sink.lines.size - 1].contains("scan_cancelled"), true)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 
     @TestCase
@@ -662,6 +684,7 @@ public class GitCodeMonitorPluginJobsTest {
         let config = defaultConfig()
         config.fullScanIntervalMinutes = 10
         config.statePath = tempStatePath("runtime-invalid-job-id")
+        config.webhook = WebhookReceiverConfig(queueDir: "${config.statePath}.queue")
         let runtime = RuntimeContainer(config)
         let state = runtime.store.load()
         let store = GcmScanJobStore(maxConcurrent: 1)
@@ -677,5 +700,6 @@ public class GitCodeMonitorPluginJobsTest {
         @Expect(cancel.frame.payload.contains("\"status\":\"job_payload_invalid\""), true)
 
         if (exists(Path(config.statePath))) { remove(Path(config.statePath)) }
+        if (exists(Path(config.webhook.queueDir))) { remove(Path(config.webhook.queueDir), recursive: true) }
     }
 }

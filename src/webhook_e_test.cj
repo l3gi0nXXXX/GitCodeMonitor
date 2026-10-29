@@ -500,14 +500,12 @@ public class GitCodeWebhookETest {
                 ))
                 @Expect(response.statusCode, 202)
             }
-            @Expect(gcmWebhookWaitUntil({ => sink.snapshot().size == 4 }, timeoutMs: 2000), true)
-            let emittedLines = sink.snapshot()
-            @Expect(emittedLines.size, 4)
+            // Complete each received event before requesting more from the bounded host window.
             for (item in 0..4) {
-                let number = 10000 + round * 16 + (if (generation == "a") { 0 } else { 8 }) + item
-                @Expect(state.hasSeen("gitcode:cangjie/compiler:pr:${number}"), true)
-            }
-            for (line in emittedLines) {
+                @Expect(gcmWebhookWaitUntil({ => sink.snapshot().size > item }, timeoutMs: 2000), true)
+                let emittedLines = sink.snapshot()
+                @Expect(emittedLines.size <= item + 2, true)
+                let line = emittedLines[item]
                 let decoded = decodeServiceFrame(line)
                 @Expect(decoded.ok, true)
                 @Expect(decoded.frame.frameType, "event")
@@ -520,6 +518,11 @@ public class GitCodeWebhookETest {
                     @Expect(decoded.frame.payload.contains(previousGeneration), false)
                 }
                 this.completeAcceptedFrameThroughHostAck(config, runtime, state, queue, line)
+            }
+            @Expect(sink.snapshot().size, 4)
+            for (item in 0..4) {
+                let number = 10000 + round * 16 + (if (generation == "a") { 0 } else { 8 }) + item
+                @Expect(state.hasSeen("gitcode:cangjie/compiler:pr:${number}"), true)
             }
             @Expect(queue.countByStatus("processed"), processedBaseline + 4)
             @Expect(queue.countByStatus("awaiting-host"), 0)
@@ -2762,51 +2765,60 @@ public class GitCodeWebhookETest {
     @TestCase
     public func s1bP1CompletesOneHundredEightUniqueDeliveriesExactlyOnce(): Unit {
         let dir = tempDir("gcm-s1b-108")
-        let config = enabledConfig(dir.join("queue").toString())
-        let queue = WebhookQueue(config.webhook.queueDir)
-        let expected = HashSet<String>()
-        for (i in 0..108) {
-            let deliveryId = "delivery-${i}"
-            let eventId = "gitcode:cangjie/compiler:pr:${1000 + i}"
-            expected.add(eventId)
-            @Expect(queue.enqueue(GitCodeWebhookDelivery(deliveryId, "main", "Merge Request Hook", 1000 + i, "body", "", "pending", 0, "", 0, "ip"), s5LifecyclePayload(1000 + i, "s1b-${i}").toArray()).ok, true)
-        }
-        let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
-        let state = MonitorState()
-        let sink = GcmMemoryLineSink()
-        let writer = GcmPluginStdioWriter(sink)
-        let batch = processWebhookBatch(config, runtime, state, queue, nowMs: 5000, maxItems: 108, eventWriter: Some<GcmPluginStdioWriter>(writer))
-        @Expect(batch.ok, true)
-        @Expect(batch.claimed, 108)
-        @Expect(sink.lines.size, 108)
-        let emitted = HashSet<String>()
-        let jobs = GcmScanJobStore(maxConcurrent: 1)
-        for (line in sink.lines) {
-            let decoded = decodeServiceFrame(line)
-            @Expect(decoded.ok, true)
-            let payload = JsonValue.fromStr(decoded.frame.payload).asObject()
-            let deliveryId = firstJsonString(payload, ["deliveryId"])
-            let eventId = firstJsonString(payload, ["eventId"])
-            let token = firstJsonString(payload, ["attemptToken"])
-            @Expect(decoded.frame.correlationId, token)
-            @Expect(expected.contains(eventId), true)
-            @Expect(emitted.contains(eventId), false)
-            emitted.add(eventId)
-            let admission = ServiceFrame("response", "admission-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "admission", "accepted")))
-            @Expect(handleGcmPluginInputLineWithJobs(encodeServiceFrame(admission).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue)).frame.frameType, "")
-            let completion = ServiceFrame("request", "completion-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "confirm-${deliveryId}", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "completion", "completed")))
-            let confirmation = handleGcmPluginInputLineWithJobs(encodeServiceFrame(completion).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
-            @Expect(confirmation.frame.frameType, "response")
-            @Expect(confirmation.frame.payload.contains("\"status\":\"host_completed\""), true)
-        }
-        @Expect(emitted.size, expected.size)
-        @Expect(queue.countByStatus("processed"), 108)
-        @Expect(queue.countByStatus("pending"), 0)
-        @Expect(queue.countByStatus("processing"), 0)
-        @Expect(queue.countByStatus("awaiting-host"), 0)
-        try { remove(dir, recursive: true) } catch (_: Exception) { () }
+        try {
+            let config = enabledConfig(dir.join("queue").toString())
+            let queue = WebhookQueue(config.webhook.queueDir)
+            let expected = HashSet<String>()
+            for (i in 0..108) {
+                let deliveryId = "delivery-${i}"
+                let eventId = "gitcode:cangjie/compiler:pr:${1000 + i}"
+                expected.add(eventId)
+                @Expect(queue.enqueue(GitCodeWebhookDelivery(deliveryId, "main", "Merge Request Hook", 1000 + i, "body", "", "pending", 0, "", 0, "ip"), s5LifecyclePayload(1000 + i, "s1b-${i}").toArray()).ok, true)
+            }
+            let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
+            let state = MonitorState()
+            let sink = GcmMemoryLineSink()
+            let writer = GcmPluginStdioWriter(sink)
+            let mono = AtomicInt64(0)
+            let sender = writer.ensureHostSender(queue, config.webhook.processor, clock: Some<() -> Int64>({ => mono.load() }))
+            let emitted = HashSet<String>()
+            let jobs = GcmScanJobStore(maxConcurrent: 1)
+            // Preserve all108 identities and completion checks while respecting the new send window.
+            for (i in 0..108) {
+                mono.store(i * 500)
+                let batch = processWebhookBatch(config, runtime, state, queue, nowMs: 5000 + i * 500, maxItems: 108, eventWriter: Some<GcmPluginStdioWriter>(writer))
+                @Expect(batch.ok, true)
+                @Expect(batch.claimed <= 2, true)
+                @Expect(sender.flow.snapshot().windowCount <= 2, true)
+                @Expect(sender.flow.snapshot().windowBytes <= 524288, true)
+                let lines = sink.snapshot()
+                @Expect(lines.size, i + 1)
+                let line = lines[i]
+                let decoded = decodeServiceFrame(line)
+                @Expect(decoded.ok, true)
+                let payload = JsonValue.fromStr(decoded.frame.payload).asObject()
+                let deliveryId = firstJsonString(payload, ["deliveryId"])
+                let eventId = firstJsonString(payload, ["eventId"])
+                let token = firstJsonString(payload, ["attemptToken"])
+                @Expect(decoded.frame.correlationId, token)
+                @Expect(expected.contains(eventId), true)
+                @Expect(emitted.contains(eventId), false)
+                emitted.add(eventId)
+                let admission = ServiceFrame("response", "admission-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: token, payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "admission", "accepted")))
+                @Expect(handleGcmPluginInputLineWithJobs(encodeServiceFrame(admission).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue)).frame.frameType, "")
+                let completion = ServiceFrame("request", "completion-${deliveryId}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", correlationId: "confirm-${deliveryId}", payload: encodeGcmEventAckPayload(GcmEventAck("1.0", deliveryId, eventId, token, "completion", "completed")))
+                let confirmation = handleGcmPluginInputLineWithJobs(encodeServiceFrame(completion).trimAscii(), config, runtime, state, jobs, webhookQueue: Some<WebhookQueue>(queue))
+                @Expect(confirmation.frame.frameType, "response")
+                @Expect(confirmation.frame.payload.contains("\"status\":\"host_completed\""), true)
+            }
+            @Expect(sink.snapshot().size, 108)
+            @Expect(emitted.size, expected.size)
+            @Expect(queue.countByStatus("processed"), 108)
+            @Expect(queue.countByStatus("pending"), 0)
+            @Expect(queue.countByStatus("processing"), 0)
+            @Expect(queue.countByStatus("awaiting-host"), 0)
+        } finally { remove(dir, recursive: true) }
     }
-
     @TestCase
     public func s2U1CancelledAndRetryAcksReturnThirtyDeliveriesToPending(): Unit {
         let dir = tempDir("gcm-s2-u1-cancelled-retry")

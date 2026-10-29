@@ -30,9 +30,12 @@ public class GcmHostEventFlowControlTests {
             @Expect(queue.recoverAwaitingHost().ok, true)
             let sink = GcmMemoryLineSink()
             let writer = GcmPluginStdioWriter(sink)
+            let mono = AtomicInt64(0)
+            let _ = writer.ensureHostSender(queue, config.webhook.processor, clock: Some<() -> Int64>({ => mono.load() }))
             let runtime = RuntimeContainer(config, sender: Some<HttpSender>(FakeHttpSender()))
             let state = MonitorState()
             for (i in 0..5) {
+                mono.store(i * 500)
                 let result = processWebhookBatch(config, runtime, state, queue, nowMs: 2000 + i * 1000, maxItems: 20, eventWriter: Some<GcmPluginStdioWriter>(writer))
                 @Expect(result.ok, true)
             }

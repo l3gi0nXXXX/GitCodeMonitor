@@ -175,7 +175,7 @@ public class GitCodeMonitorPluginRuntimeTest {
         if (pendingBeforeStart) {
             @Expect(queue.markHostRetry(deliveryId, eventId, oldAttemptToken, "host_ack_lost", 0).ok, true)
         }
-        "${sanitizeDeliveryIdForPath(deliveryId)}:1000:${eventId}:2"
+        "${sanitizeDeliveryIdForPath(deliveryId)}:1000:${gcmHostEventIdentity(eventId)}:2"
     }
 
     private func readFixture(path: String): String {

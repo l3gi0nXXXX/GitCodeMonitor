@@ -228,6 +228,24 @@ public class GcmMemoryLineSink <: GcmPluginLineSink {
 public class GcmPluginStdioWriter {
     private let sink: GcmPluginLineSink
     private let lock = Mutex()
+    private let senderLock = Mutex()
+    private var hostSender: ?GcmHostEventSender = None<GcmHostEventSender>
+
+    public func ensureHostSender(queue: WebhookQueue, config: WebhookProcessorConfig, clock!: ?() -> Int64 = None<() -> Int64>): GcmHostEventSender {
+        synchronized(this.senderLock) {
+            match (this.hostSender) {
+                case Some(value) =>
+                    if (value.queue.queueDir != queue.queueDir) { throw Exception("host_sender_queue_mismatch") }
+                    value
+                case None =>
+                    let sender = GcmHostEventSender(queue, this, config: config, clock: clock)
+                    this.hostSender = Some<GcmHostEventSender>(sender)
+                    sender
+            }
+        }
+    }
+
+    public func sharedHostSender(): ?GcmHostEventSender { synchronized(this.senderLock) { this.hostSender } }
 
     public init(sink: GcmPluginLineSink) {
         this.sink = sink
@@ -1067,6 +1085,7 @@ public func gcmPluginMain(args: Array<String>): Int64 {
         writer.writeFrame(ServiceFrame("response", "initialize", GCM_SERVICE_PLUGIN_ID, method: "initialize", payload: "{\"ok\":false,\"status\":\"${jsonEscape(recovered.status)}\"}"))
         return 2
     }
+    let _ = writer.ensureHostSender(queue, loaded.config.webhook.processor)
     let listener = WebhookHttpServerRuntime(loaded.config, queue)
     let _ = listener.start()
     let processorLoop = WebhookProcessorLoopRuntime(loaded.config, runtime, state, queue, pluginStdioMode: true)
@@ -1522,10 +1541,22 @@ private func handleGcmEventAck(frame: ServiceFrame, webhookQueue: ?WebhookQueue)
         let transition = if (ack.status == "accepted") {
             queue.markHostAdmitted(ack.deliveryId, ack.eventId, ack.attemptToken)
         } else {
-            queue.markHostRetry(ack.deliveryId, ack.eventId, ack.attemptToken, "host_${ack.status}", DateTime.now().toUnixTimeStamp().toMilliseconds() + 1000)
+            let now = DateTime.now().toUnixTimeStamp().toMilliseconds()
+            let deadline = match (queue.sharedHostSender()) {
+                case Some(sender) => sender.retryDeadline(ack.deliveryId, now)
+                case None => computeHostRetryDeadline(now, (queue.loadDelivery(ack.deliveryId) ?? GitCodeWebhookDelivery("", "", "", 0, "", "", "", 0, "", 0, "")).admissionAttempt)
+            }
+            queue.markHostRetry(ack.deliveryId, ack.eventId, ack.attemptToken, "host_${ack.status}", deadline)
         }
         if (!transition.ok) {
             appendGcmRuntimeDiagnostic("event_ack_ignored", detail: "status=${transition.status}")
+        } else {
+            match (queue.sharedHostSender()) {
+                case Some(sender) =>
+                    if (ack.status == "accepted") { sender.recordAdmitted(ack.deliveryId, ack.attemptToken) }
+                    else { sender.recordRejected(ack.deliveryId, ack.attemptToken) }
+                case None => ()
+            }
         }
         return GcmPluginFrameHandleResult(transition.ok)
     }
@@ -1534,6 +1565,12 @@ private func handleGcmEventAck(frame: ServiceFrame, webhookQueue: ?WebhookQueue)
     let durable = transition.ok && (transition.status == "host_completed" || transition.status == "already_completed")
     if (!durable) {
         appendGcmRuntimeDiagnostic("event_ack_ignored", detail: "status=${transition.status}")
+    }
+    if (durable) {
+        match (queue.sharedHostSender()) {
+            case Some(sender) => sender.recordCompleted(ack.deliveryId, ack.attemptToken)
+            case None => ()
+        }
     }
     gcmEventAckHandleResult(frame, durable, transition.status, ack: ack)
 }
@@ -1567,8 +1604,14 @@ public func handleGcmPluginInputLinesForTest(lines: Array<String>, config: Monit
     out.toArray()
 }
 
-public func emitGcmAcceptedEvent(event: GitCodeEvent, host: MetisHostClient): HostEmitResult {
-    host.emit(ServiceFrame("event", "accepted-${event.id}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", payload: eventPayload(event)))
+public func emitGcmAcceptedEvent(event: GitCodeEvent, host: MetisHostClient, sender!: ?GcmHostEventSender = None<GcmHostEventSender>): HostEmitResult {
+    let frame = gcmAcceptedScanEventFrame("internal", event, deliveryId: "internal-${gcmHostEventIdentity(event.id)}", attemptToken: "prepared")
+    match (sender) {
+        case Some(value) =>
+            let result = value.emitAcceptedEvent(frame, "internal-${gcmHostEventIdentity(event.id)}", event.id)
+            HostEmitResult(result.ok, result.status, frame: frame)
+        case None => host.emit(ServiceFrame("event", "accepted-${event.id}", GCM_SERVICE_PLUGIN_ID, method: "emitCapabilityEvent", capabilityId: "gitcode.event.accepted", payload: eventPayload(event)))
+    }
 }
 
 public func emitGcmIgnoredEvent(event: GitCodeIgnoredEvent, host: MetisHostClient): HostEmitResult {

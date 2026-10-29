@@ -488,6 +488,10 @@ func scanOnceRuntimeBoundedForJob(
     job: GcmScanJob,
     eventWriter!: Option<GcmPluginStdioWriter> = None<GcmPluginStdioWriter>
 ): ScanResult {
+    match (eventWriter) {
+        case Some(writer) => let _ = writer.ensureHostSender(WebhookQueue(config.webhook.queueDir), config.webhook.processor)
+        case None => ()
+    }
     let result = emptyScanResult(config)
     for (org in config.orgs) {
         var page: Int64 = 1
@@ -528,8 +532,8 @@ func scanOnceRuntimeBoundedForJob(
                     result.checkedItems++
                     let baselineMode = !job.backfill && !hadBaseline
                     try {
-                        let processed = processRuntimeEvent(config, state, event, baselineMode: baselineMode)
-                        if (processed.newEvents > 0) {
+                        let needsHost = !baselineMode && !state.hasSeen(event.id) && !filterEventWithConfig(config, event).ignored
+                        if (needsHost) {
                             match (eventWriter) {
                                 case Some(writer) =>
                                     let maintainerContext = resolveGcmMaintainerContext(
@@ -543,6 +547,7 @@ func scanOnceRuntimeBoundedForJob(
                                 case None => ()
                             }
                         }
+                        let processed = processRuntimeEvent(config, state, event, baselineMode: baselineMode)
                         result.absorb(processed)
                     } catch (e: Exception) {
                         let errorKind = gcmClassifyScanRuntimeError(e.message)
@@ -570,7 +575,12 @@ func emitGcmScanJobEvent(job: GcmScanJob, writer: GcmPluginStdioWriter): Unit {
 }
 
 func emitGcmAcceptedScanEvent(jobId: String, event: GitCodeEvent, writer: GcmPluginStdioWriter, discussionContext!: ?GitCodeDiscussionContext = None<GitCodeDiscussionContext>, maintainerContext!: ?GcmMaintainerContext = None<GcmMaintainerContext>): Unit {
-    writer.writeFrame(gcmAcceptedScanEventFrame(jobId, event, discussionContext: discussionContext, maintainerContext: maintainerContext))
+    let sender = writer.sharedHostSender().getOrThrow()
+    let deliveryId = "scan-${gcmHostEventIdentity(event.id)}"
+    let frame = gcmAcceptedScanEventFrame(jobId, event, discussionContext: discussionContext, maintainerContext: maintainerContext, deliveryId: deliveryId, attemptToken: "prepared")
+    let emitted = sender.stageAndTrySend(deliveryId, event.id, frame)
+    // A disk failure must not let the caller mark the event seen without a durable frame.
+    if (!emitted.prepared) { throw Exception("host_prepare_failed") }
 }
 
 func gcmAcceptedScanEventFrame(jobId: String, event: GitCodeEvent, discussionContext!: ?GitCodeDiscussionContext = None<GitCodeDiscussionContext>, maintainerContext!: ?GcmMaintainerContext = None<GcmMaintainerContext>, deliveryId!: String = "", attemptToken!: String = ""): ServiceFrame {
