@@ -58,15 +58,24 @@ public class GcmHostEventFlowController {
     }
 
     // Only the worker uses this wait. ACK handling never waits for business credits.
-    public func waitForChange(timeoutMs: Int64, cancelled!: ?() -> Bool = None<() -> Bool>): Unit {
+    public func waitForChange(timeoutMs: Int64, cancelled!: ?() -> Bool = None<() -> Bool>, observedRevision!: ?Int64 = None<Int64>): Unit {
         synchronized(this.lock) {
-            let observed = this.revision
+            let observed = observedRevision ?? this.revision
             let _ = this.changed.waitUntil({ => this.revision != observed || (cancelled?() ?? false) }, timeout: Duration.millisecond * max(1, timeoutMs))
         }
     }
     public func wake(): Unit {
         synchronized(this.lock) { this.revision++; this.changed.notifyAll() }
     }
+
+    // Pure pacing/read tickets: neither method expires credits nor mutates flow state.
+    public func remainingSendIntervalMs(): Int64 {
+        synchronized(this.lock) {
+            if (this.lastSendAtMs < 0) { return 0 }
+            max(0, this.config.hostSendMinIntervalMs - (this.clock() - this.lastSendAtMs))
+        }
+    }
+    public func changeRevision(): Int64 { synchronized(this.lock) { this.revision } }
 
     public func maxFrameBytes(): Int64 { this.config.maxHostInFlightBytes }
 
@@ -135,6 +144,7 @@ public class GcmHostEventFlowController {
     public func resetGeneration(): Unit {
         synchronized(this.lock) {
             this.generation++; this.reservations.clear(); this.bytes = 0; this.lastSendAtMs = -1
+            this.revision++; this.changed.notifyAll()
         }
     }
 

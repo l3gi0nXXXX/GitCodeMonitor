@@ -7,6 +7,7 @@ import std.sync.*
 import std.time.*
 import std.unittest.testmacro.*
 import stdx.encoding.json.{JsonString, JsonValue}
+import std.env.removeVariable
 
 private class BpThrowingLineSink <: GcmPluginLineSink {
     public let lines = ArrayList<String>()
@@ -698,4 +699,311 @@ public class GcmHostEventSenderTests {
         }
     }
 
+    @TestCase
+    public func f11U2EarlyAdmissionAndCompletionAckKeepOnlyRemainingDelay(): Unit {
+        let f = BpSenderFixture()
+        let previousLease = getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")
+        let observed = ArrayList<Int64>()
+        var formal = false
+        var firstError = None<Exception>
+        try {
+            File.writeTo(f.dir.join("f11-tick.owner"), "gcm-f11-tick-v1\ntestPid:${getProcessId()}\ncase:U2\n".toArray())
+            println("F11-TICK fixture=${f.dir.fileName};case=U2")
+            setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", f.dir.join("test.lease.json").toString())
+            @Assert(f.stage("f11-u2-a").sent, true)
+            let first = f.sink.snapshot()[0]
+            @Assert(f.queue.stageHostEventFrame("f11-u2-b", "event-f11-u2-b", encodeServiceFrame(f.frame("f11-u2-b")).toArray()).ok, true)
+            let loop = WebhookProcessorLoopRuntime(f.config, f.runtime, f.state, f.queue, pluginStdioMode: true)
+            for ((now, expected) in [(200, 300), (388, 112)]) {
+                f.mono.store(now)
+                @Assert(f.ack(first, if (now == 200) { "admission" } else { "completion" },
+                    if (now == 200) { "accepted" } else { "completed" }).ok, true)
+                let ticked = loop.tick(nowMs: 1000 + now, eventWriter: Some<GcmPluginStdioWriter>(f.writer))
+                observed.add(ticked.sleepMs)
+                @Assert(ticked.result.ok, true)
+                @Assert(ticked.result.deferred, 1)
+                @Assert(ticked.result.sent, 0)
+                @Assert(f.sink.snapshot().size, 1)
+                @Assert(f.sender.flow.snapshot().windowCount, if (now == 200) { 1 } else { 0 })
+                @Assert(f.sender.flow.snapshot().windowBytes <= 524288, true)
+                @Assert(f.sender.flow.snapshot().lastDeferredReason, "send_interval")
+                @Assert(ticked.sleepMs, expected)
+            }
+            f.mono.store(500)
+            let sent = loop.tick(nowMs: 1500, eventWriter: Some<GcmPluginStdioWriter>(f.writer))
+            @Assert(sent.result.ok, true)
+            @Assert(sent.result.sent, 1)
+            @Assert(f.sink.snapshot().size, 2)
+            f.complete(f.sink.snapshot()[1])
+            @Assert(f.queue.countByStatus("processed"), 2)
+            @Assert(f.queue.countByStatus("pending"), 0)
+            @Assert(f.queue.countByStatus("awaiting-host"), 0)
+            @Assert(f.sender.flow.snapshot().windowCount, 0)
+            formal = true
+        } catch (error: Exception) { firstError = Some(error) }
+        finally {
+            var saved = false
+            try { f11TickWriteProof(f, formal, observed); saved = true }
+            catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            finally {
+                try { match (previousLease) { case Some(value) => setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", value) case None => removeVariable("METIS_SERVICE_PLUGIN_LEASE_PATH") } }
+                catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            }
+            if (formal && saved && firstError.isNone()) {
+                try { f.cleanup() } catch (error: Exception) { firstError = Some(error) }
+            }
+        }
+        if (let Some(error) <- firstError) { throw error }
+    }
+
+    @TestCase
+    public func f11B2RepeatedEarlyWakesCannotRestartWholeInterval(): Unit {
+        let f = BpSenderFixture()
+        let previousLease = getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")
+        let observed = ArrayList<Int64>()
+        var formal = false
+        var firstError = None<Exception>
+        try {
+            File.writeTo(f.dir.join("f11-tick.owner"), "gcm-f11-tick-v1\ntestPid:${getProcessId()}\ncase:B2\n".toArray())
+            println("F11-TICK fixture=${f.dir.fileName};case=B2")
+            setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", f.dir.join("test.lease.json").toString())
+            @Assert(f.stage("f11-b2-a").sent, true)
+            let first = f.sink.snapshot()[0]
+            @Assert(f.queue.stageHostEventFrame("f11-b2-b", "event-f11-b2-b", encodeServiceFrame(f.frame("f11-b2-b")).toArray()).ok, true)
+            let loop = WebhookProcessorLoopRuntime(f.config, f.runtime, f.state, f.queue, pluginStdioMode: true)
+            for ((now, expected) in [(100, 400), (200, 300), (300, 200), (400, 100), (499, 1)]) {
+                f.mono.store(now)
+                if (now == 100 || now == 200) { @Assert(f.ack(first, "admission", "accepted").ok, true) }
+                else if (now == 300) { @Assert(f.ack(first, "completion", "completed").ok, true) }
+                else if (now == 400) { f.sender.flow.wake() }
+                let ticked = loop.tick(nowMs: 1000 + now, eventWriter: Some<GcmPluginStdioWriter>(f.writer))
+                observed.add(ticked.sleepMs)
+                @Assert(ticked.result.ok, true)
+                @Assert(ticked.result.deferred, 1)
+                @Assert(ticked.result.sent, 0)
+                @Assert(f.sink.snapshot().size, 1)
+                @Assert(f.sender.flow.snapshot().windowCount, if (now <= 200) { 1 } else { 0 })
+                @Assert(f.sender.flow.snapshot().windowBytes <= 524288, true)
+                @Assert(f.sender.flow.snapshot().lastDeferredReason, "send_interval")
+                @Assert(ticked.sleepMs, expected)
+            }
+            f.mono.store(500)
+            let sent = loop.tick(nowMs: 1500, eventWriter: Some<GcmPluginStdioWriter>(f.writer))
+            @Assert(sent.result.ok, true)
+            @Assert(sent.result.sent, 1)
+            @Assert(f.sink.snapshot().size, 2)
+            f.complete(f.sink.snapshot()[1])
+            @Assert(f.queue.countByStatus("processed"), 2)
+            @Assert(f.queue.countByStatus("pending"), 0)
+            @Assert(f.queue.countByStatus("awaiting-host"), 0)
+            @Assert(f.sender.flow.snapshot().windowCount, 0)
+            formal = true
+        } catch (error: Exception) { firstError = Some(error) }
+        finally {
+            var saved = false
+            try { f11TickWriteProof(f, formal, observed); saved = true }
+            catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            finally {
+                try { match (previousLease) { case Some(value) => setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", value) case None => removeVariable("METIS_SERVICE_PLUGIN_LEASE_PATH") } }
+                catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            }
+            if (formal && saved && firstError.isNone()) {
+                try { f.cleanup() } catch (error: Exception) { firstError = Some(error) }
+            }
+        }
+        if (let Some(error) <- firstError) { throw error }
+    }
+
+    @TestCase
+    public func f11N2NonRateDeferralsRetainBackoffAndCredits(): Unit {
+        for (kind in ["full", "empty", "fenced", "oversize", "bytes", "disk"]) {
+            let config = if (kind == "bytes") { WebhookProcessorConfig(maxHostInFlightBytes: 60000) } else { WebhookProcessorConfig() }
+            f11SenderCase("N2-" + kind, config, { f =>
+                let loop = WebhookProcessorLoopRuntime(f.config, f.runtime, f.state, f.queue, pluginStdioMode: kind != "disk")
+                if (kind == "full") {
+                    @Assert(f.stage("full-a").sent, true)
+                    f.mono.store(500); @Assert(f.stage("full-b").sent, true)
+                    for (line in f.sink.snapshot()) { @Assert(f.ack(line, "admission", "accepted").ok, true) }
+                    f.mono.store(1000)
+                    @Assert(f.queue.stageHostEventFrame("full-c", "event-full-c", encodeServiceFrame(f.frame("full-c")).toArray()).ok, true)
+                } else if (kind == "fenced") {
+                    @Assert(f.queue.stageHostEventFrame("fenced", "event-fenced", encodeServiceFrame(f.frame("fenced")).toArray()).ok, true)
+                    f.sender.fence(); f.mono.store(500)
+                } else if (kind == "oversize") {
+                    @Assert(f.queue.stageHostEventFrame("oversize", "event-oversize", encodeServiceFrame(f.frameOfSize("oversize", 524289)).toArray()).ok, true)
+                } else if (kind == "bytes") {
+                    @Assert(f.sender.stageAndTrySend("bytes-a", "event-bytes-a", f.frameOfSize("bytes-a", 40000), nowMs: 1000).sent, true)
+                    @Assert(f.sender.flow.snapshot().windowBytes, 40000)
+                    f.mono.store(500)
+                    @Assert(f.queue.stageHostEventFrame("bytes-b", "event-bytes-b", encodeServiceFrame(f.frameOfSize("bytes-b", 40000)).toArray()).ok, true)
+                } else if (kind == "disk") {
+                    Directory.create(Path(f.queue.queueDir), recursive: true)
+                    File.writeTo(Path(f.queue.queueDir).join("host-frame"), "synthetic-disk-block".toArray())
+                    let body = "{\"object_kind\":\"merge_request\",\"project\":{\"path_with_namespace\":\"cangjie/compiler\"},\"object_attributes\":{\"iid\":12345,\"action\":\"open\",\"title\":\"中文🙂\",\"description\":\"review\",\"url\":\"https://example.invalid/pulls/12345\"},\"user\":{\"name\":\"tester\",\"username\":\"tester\"}}"
+                    @Assert(f.queue.enqueue(GitCodeWebhookDelivery("raw-disk-failure", "main", "Merge Request Hook", 1000, "body", "", "pending", 0, "", 0, ""), body.toArray()).ok, true)
+                }
+                let ticked = loop.tick(nowMs: 1000 + f.mono.load(), eventWriter: Some<GcmPluginStdioWriter>(f.writer))
+                if (kind == "disk") {
+                    @Assert(ticked.result.ok, false)
+                    @Assert(ticked.result.status, "queue_transition_failed")
+                    @Assert(ticked.sleepMs, 5000)
+                    @Assert(f.state.hasSeen("gitcode:cangjie/compiler:pr:12345"), false)
+                    @Assert(f.queue.findStatus("raw-disk-failure"), "pending")
+                    @Assert(f.sink.snapshot().size, 0)
+                } else if (kind == "oversize") {
+                    @Assert(ticked.result.ok, true)
+                    @Assert(ticked.result.deferred, 1)
+                    @Assert(ticked.sleepMs, 500)
+                    @Assert(f.sender.flow.snapshot().lastDeferredReason, "host_frame_over_budget")
+                    @Assert(f.queue.loadDelivery("oversize").getOrThrow().nextAttemptAtMs, 61000)
+                    let future = loop.tick(nowMs: 1001, eventWriter: Some<GcmPluginStdioWriter>(f.writer))
+                    @Assert(future.result.claimed, 0)
+                    @Assert(future.sleepMs, 1000)
+                    @Assert(f.sink.snapshot().size, 0)
+                } else if (kind == "bytes") {
+                    @Assert(ticked.result.ok, true)
+                    @Assert(ticked.result.deferred, 1)
+                    @Assert(ticked.sleepMs, 500)
+                    @Assert(f.sender.flow.snapshot().lastDeferredReason, "byte_window_full")
+                    @Assert(f.sender.flow.snapshot().windowCount, 1)
+                    @Assert(f.sender.flow.snapshot().windowBytes, 40000)
+                    @Assert(f.sink.snapshot().size, 1)
+                } else {
+                    @Assert(ticked.result.ok, true)
+                    @Assert(ticked.result.claimed, 0)
+                    @Assert(ticked.sleepMs, 1000)
+                    @Assert(f.sink.snapshot().size, if (kind == "full") { 2 } else { 0 })
+                    @Assert(f.sender.flow.snapshot().windowCount, if (kind == "full") { 2 } else { 0 })
+                }
+            })
+        }
+    }
+
+    @TestCase
+    public func f11P1RealWorkerSeesAckDuringTickWithoutLostWake(): Unit {
+        let f = BpSenderFixture(processor: WebhookProcessorConfig(hostSendMinIntervalMs: 60000))
+        let previousLease = getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")
+        let released = AtomicBool(false); let secondEntered = AtomicBool(false); let entries = AtomicInt64(0)
+        let mono = f.mono
+        let sink = BpPacingLineSink(mono, false, false, { line => f.complete(line) })
+        let writer = GcmPluginStdioWriter(sink)
+        let sender = writer.ensureHostSender(f.queue, f.config.webhook.processor, clock: Some<() -> Int64>({ => mono.load() }))
+        let worker = WebhookProcessorLoopRuntime(f.config, f.runtime, f.state, f.queue, pluginStdioMode: true,
+            beforeTickForTest: Some<() -> Unit>({ =>
+                if (entries.fetchAdd(1) == 1) {
+                    secondEntered.store(true)
+                    while (!released.load()) { sleep(Duration.millisecond) }
+                }
+            }))
+        var stopFuture = None<Future<WebhookProcessorLoopStopResult>>
+        var stopJoined = false; var terminal = false; var formal = false; var saved = false
+        var firstError = None<Exception>
+        try {
+            File.writeTo(f.dir.join("f11-worker.owner"), "gcm-f11-worker-v1\ntestPid:${getProcessId()}\ncase:P1\n".toArray())
+            println("F11-WORKER fixture=${f.dir.fileName};case=P1")
+            setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", f.dir.join("test.lease.json").toString())
+            for (id in ["worker-a", "worker-b"]) {
+                @Assert(f.queue.stageHostEventFrame(id, "event-${id}", encodeServiceFrame(f.frame(id)).toArray()).ok, true)
+            }
+            let observationDeadline = MonoTime.now() + Duration.second * 2
+            worker.start(eventWriter: Some<GcmPluginStdioWriter>(writer))
+            while (!secondEntered.load() && MonoTime.now() < observationDeadline) { sleep(Duration.millisecond) }
+            @Assert(secondEntered.load(), true)
+            @Assert(sink.lines.size, 1)
+            @Assert(sender.flow.remainingSendIntervalMs(), 60000)
+            @Assert(sender.flow.snapshot().windowCount, 0)
+            @Assert(f.queue.countByStatus("processed"), 1)
+            let stopping = spawn { worker.stop() }; stopFuture = Some(stopping)
+            released.store(true)
+            let remaining = observationDeadline - MonoTime.now(); @Assert(remaining > Duration.Zero, true)
+            let stopped = stopping.get(remaining); stopJoined = true; terminal = stopped.ok && stopped.workerSettled
+            @Assert(terminal, true)
+            @Assert(stopped.durationMs < 2000, true)
+            @Assert(f.queue.countByStatus("processed"), 1)
+            @Assert(f.queue.countByStatus("pending"), 1)
+            @Assert(f.queue.countByStatus("awaiting-host"), 0)
+            @Assert(sender.flow.snapshot().windowCount, 0)
+            @Assert(sink.lines.size, 1)
+            formal = true
+        } catch (error: Exception) { firstError = Some(error) }
+        finally {
+            let cleanupDeadline = MonoTime.now() + Duration.second * 2
+            try {
+                File.writeTo(f.dir.join("worker-before-fallback.json"),
+                    "{\"formal\":${formal},\"beforeFallback\":true,\"secondEntered\":${secondEntered.load()},\"stopFutureJoined\":${stopJoined},\"publicStopTerminal\":${terminal}}".toArray())
+                saved = true
+            } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            finally {
+                released.store(true)
+                try {
+                    if (stopFuture.isNone()) {
+                        let milliseconds = (cleanupDeadline - MonoTime.now()).toMilliseconds()
+                        if (milliseconds <= 0) {
+                            let _ = worker.stop(timeoutMs: 0)
+                            throw Exception("f11_worker_cleanup_deadline")
+                        }
+                        let stopping = spawn { worker.stop(timeoutMs: milliseconds) }; stopFuture = Some(stopping)
+                    }
+                    if (!stopJoined) {
+                        let remaining = cleanupDeadline - MonoTime.now()
+                        if (remaining <= Duration.Zero) { throw Exception("f11_worker_cleanup_deadline") }
+                        let stopped = stopFuture.getOrThrow().get(remaining)
+                        stopJoined = true; terminal = stopped.ok && stopped.workerSettled
+                    }
+                    if (!terminal) {
+                        let milliseconds = (cleanupDeadline - MonoTime.now()).toMilliseconds()
+                        if (milliseconds <= 0) { throw Exception("f11_worker_cleanup_deadline") }
+                        let stopped = worker.stop(timeoutMs: milliseconds); terminal = stopped.ok && stopped.workerSettled
+                    }
+                } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+                if (terminal && stopJoined) {
+                    try { match (previousLease) { case Some(value) => setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", value) case None => removeVariable("METIS_SERVICE_PLUGIN_LEASE_PATH") } }
+                    catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+                }
+            }
+            if ((!terminal || !stopJoined || MonoTime.now() > cleanupDeadline) && firstError.isNone()) {
+                firstError = Some(Exception("f11_worker_cleanup_pending"))
+            }
+            if (formal && saved && terminal && stopJoined && firstError.isNone()) {
+                try { f.cleanup() } catch (error: Exception) { firstError = Some(error) }
+            }
+        }
+        if (let Some(error) <- firstError) { throw error }
+    }
+
+
+}
+
+private func f11TickWriteProof(f: BpSenderFixture, formal: Bool, observed: ArrayList<Int64>): Unit {
+    let values = ArrayList<String>()
+    for (value in observed) { values.add(value.toString()) }
+    let state = f.sender.flow.snapshot()
+    File.writeTo(f.dir.join("f11-tick-before-cleanup.json"),
+        ("{\"formal\":${formal},\"beforeCleanup\":true,\"monoMs\":${f.mono.load()},\"sleepMs\":[${String.join(values.toArray(), delimiter: ",")}]," +
+        "\"frames\":${f.sink.snapshot().size},\"windowCount\":${state.windowCount},\"windowBytes\":${state.windowBytes}," +
+        "\"pending\":${f.queue.countByStatus("pending")},\"awaiting\":${f.queue.countByStatus("awaiting-host")},\"processed\":${f.queue.countByStatus("processed")}}").toArray())
+}
+
+private func f11SenderCase(name: String, config: WebhookProcessorConfig, action: (BpSenderFixture) -> Unit): Unit {
+    let f = BpSenderFixture(processor: config)
+    let previousLease = getVariable("METIS_SERVICE_PLUGIN_LEASE_PATH")
+    var formal = false; var saved = false; var firstError = None<Exception>
+    try {
+        File.writeTo(f.dir.join("f11-sender.owner"), "gcm-f11-sender-v1\ntestPid:${getProcessId()}\ncase:${name}\n".toArray())
+        println("F11-SENDER fixture=${f.dir.fileName};case=${name}")
+        setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", f.dir.join("test.lease.json").toString())
+        action(f); formal = true
+    } catch (error: Exception) { firstError = Some(error) }
+    finally {
+        try { f11TickWriteProof(f, formal, ArrayList<Int64>()); saved = true }
+        catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+        finally {
+            try { match (previousLease) { case Some(value) => setVariable("METIS_SERVICE_PLUGIN_LEASE_PATH", value) case None => removeVariable("METIS_SERVICE_PLUGIN_LEASE_PATH") } }
+            catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+        }
+        if (formal && saved && firstError.isNone()) {
+            try { f.cleanup() } catch (error: Exception) { firstError = Some(error) }
+        }
+    }
+    if (let Some(error) <- firstError) { throw error }
 }

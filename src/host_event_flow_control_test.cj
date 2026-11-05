@@ -6,6 +6,7 @@ import std.time.*
 import std.sync.*
 import std.unittest.testmacro.*
 import stdx.encoding.json.JsonValue
+import std.fs.File
 
 @Test
 public class GcmHostEventFlowControlTests {
@@ -120,4 +121,140 @@ public class GcmHostEventFlowControlTests {
         @Expect(flow.snapshot().windowBytes, 0)
     }
 
+    @TestCase
+    public func f11U1RemainingIntervalUsesMonotonicWriteFinish(): Unit {
+        f11FlowCase("U1", { flow, mono, _ =>
+            @Assert(flow.remainingSendIntervalMs(), 0)
+            @Assert(flow.tryReserve("a", "old", 10).ok, true)
+            let revision = flow.changeRevision()
+            for ((now, expected) in [(200, 300), (388, 112), (499, 1), (500, 0), (501, 0)]) {
+                mono.store(now)
+                @Assert(flow.remainingSendIntervalMs(), expected)
+                @Assert(flow.changeRevision(), revision)
+                @Assert(flow.snapshot().windowCount, 1)
+                @Assert(flow.snapshot().windowBytes, 10)
+                @Assert(flow.snapshot().generation, 1)
+                @Assert(flow.snapshot().deferred, 0)
+            }
+            mono.store(1000); flow.recordWriteFinished(1)
+            mono.store(1499); @Assert(flow.remainingSendIntervalMs(), 1)
+            mono.store(1500); @Assert(flow.remainingSendIntervalMs(), 0)
+            @Assert(flow.changeRevision(), revision)
+        })
+    }
+
+    @TestCase
+    public func f11B1BoundaryResetAndStaleGenerationDoNotMoveDeadline(): Unit {
+        f11FlowCase("B1", { flow, mono, _ =>
+            let old = flow.tryReserve("a", "old", 10)
+            @Assert(old.ok, true)
+            mono.store(499); @Assert(flow.tryReserve("next", "next", 10).status, "send_interval")
+            mono.store(500); @Assert(flow.tryReserve("next", "next", 10).ok, true)
+            flow.resetGeneration()
+            @Assert(flow.remainingSendIntervalMs(), 0)
+            @Assert(flow.snapshot().windowCount, 0)
+            let fresh = flow.tryReserve("a", "new", 20)
+            @Assert(fresh.ok, true)
+            @Assert(flow.complete("a", "old"), false)
+            mono.store(900); flow.recordWriteFinished(old.generation)
+            @Assert(flow.remainingSendIntervalMs(), 100)
+            @Assert(flow.snapshot().windowCount, 1)
+            mono.store(1000); @Assert(flow.remainingSendIntervalMs(), 0)
+            flow.recordWriteFinished(fresh.generation)
+            mono.store(1499); @Assert(flow.remainingSendIntervalMs(), 1)
+            mono.store(1500); @Assert(flow.remainingSendIntervalMs(), 0)
+            @Assert(flow.markAdmitted("a", "new"), true)
+            @Assert(flow.complete("a", "new"), true)
+            @Assert(flow.snapshot().windowBytes, 0)
+        })
+    }
+
+    @TestCase
+    public func f11N1ChangeBeforeWaitAndCancellationArePersistent(): Unit {
+        for (kind in ["admission", "wake", "reset", "cancel", "unchanged"]) {
+            f11FlowCase("N1-" + kind, { flow, _, dir =>
+                @Assert(flow.tryReserve("a", "t", 10).ok, true)
+                let revision = flow.changeRevision()
+                let cancelled = AtomicBool(kind == "cancel")
+                if (kind == "admission") { @Assert(flow.markAdmitted("a", "t"), true) }
+                else if (kind == "wake") { flow.wake() }
+                else if (kind == "reset") { flow.resetGeneration() }
+                f11ObserveFlowWait(flow, revision, cancelled, kind != "unchanged", dir)
+            })
+        }
+    }
+
+
+}
+
+private func f11FlowCase(name: String, action: (GcmHostEventFlowController, AtomicInt64, Path) -> Unit): Unit {
+    let dir = Directory.createTemp("/tmp")
+    let mono = AtomicInt64(0)
+    let flow = GcmHostEventFlowController(clock: Some<() -> Int64>({ => mono.load() }))
+    var formal = false; var saved = false; var firstError = None<Exception>
+    try {
+        File.writeTo(dir.join("f11-flow.owner"), "gcm-f11-flow-v1\ntestPid:${getProcessId()}\ncase:${name}\n".toArray())
+        println("F11-FLOW fixture=${dir.fileName};case=${name}")
+        action(flow, mono, dir); formal = true
+    } catch (error: Exception) { firstError = Some(error) }
+    finally {
+        try {
+            File.writeTo(dir.join("formal-before-cleanup.json"),
+                "{\"formal\":${formal},\"beforeCleanup\":true,\"windowCount\":${flow.snapshot().windowCount},\"windowBytes\":${flow.snapshot().windowBytes}}".toArray())
+            saved = true
+        } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+        if (formal && saved && firstError.isNone()) {
+            try { remove(dir, recursive: true) } catch (error: Exception) { firstError = Some(error) }
+        }
+    }
+    if (let Some(error) <- firstError) { throw error }
+}
+
+private func f11ObserveFlowWait(flow: GcmHostEventFlowController, revision: Int64, cancelled: AtomicBool,
+    expectEarly: Bool, dir: Path): Unit {
+    let entered = AtomicBool(false); let released = AtomicBool(false); let settled = AtomicBool(false)
+    let returnedEarly = AtomicBool(false); let failed = AtomicBool(false)
+    let observationDeadline = MonoTime.now() + Duration.second * 2
+    let worker = spawn {
+        try {
+            entered.store(true)
+            flow.waitForChange(60000, cancelled: Some<() -> Bool>({ => cancelled.load() }), observedRevision: Some(revision))
+            returnedEarly.store(!released.load())
+        } catch (_: Exception) { failed.store(true) }
+        finally { settled.store(true) }
+    }
+    var joined = false; var firstError = None<Exception>
+    try {
+        if (!expectEarly) {
+            while (!entered.load() && MonoTime.now() < observationDeadline) { sleep(Duration.millisecond) }
+            @Assert(entered.load(), true)
+            // Black-box control only: this does not claim observation of Condition's private wait entry.
+            released.store(true); flow.wake()
+        }
+        let remaining = observationDeadline - MonoTime.now(); @Assert(remaining > Duration.Zero, true)
+        let _ = worker.get(remaining); joined = settled.load()
+        @Assert(joined && !failed.load(), true)
+        @Assert(returnedEarly.load(), expectEarly)
+    } catch (error: Exception) { firstError = Some(error) }
+    finally {
+        let cleanupDeadline = MonoTime.now() + Duration.second * 2
+        try {
+            File.writeTo(dir.join("wait-before-fallback.json"),
+                "{\"joined\":${joined},\"settled\":${settled.load()},\"returnedBeforeRelease\":${returnedEarly.load()},\"failed\":${failed.load()}}".toArray())
+        } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+        finally {
+            released.store(true); cancelled.store(true); flow.wake()
+            if (!joined) {
+                try {
+                    let remaining = cleanupDeadline - MonoTime.now()
+                    if (remaining <= Duration.Zero) { throw Exception("f11_wait_cleanup_deadline") }
+                    let _ = worker.get(remaining); joined = settled.load()
+                } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            }
+        }
+        if ((!joined || MonoTime.now() > cleanupDeadline) && firstError.isNone()) {
+            firstError = Some(Exception("f11_wait_cleanup_pending"))
+        }
+    }
+    if (let Some(error) <- firstError) { throw error }
 }

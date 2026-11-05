@@ -283,6 +283,13 @@ public class WebhookProcessorLoopRuntime {
         } else if (result.sent > 0 || result.deferred > 0) {
             this.consecutiveWorkBatches = 0
             sleepMs = this.config.webhook.processor.hostSendMinIntervalMs
+            match (this.queue.sharedHostSender()) {
+                case Some(sender) =>
+                    if (result.sent > 0 || sender.flow.snapshot().lastDeferredReason == "send_interval") {
+                        sleepMs = sender.flow.remainingSendIntervalMs()
+                    }
+                case None => ()
+            }
         } else if (didWork) {
             this.consecutiveWorkBatches++
             if (this.consecutiveWorkBatches >= this.maxConsecutiveWorkBatchesBeforeYield) {
@@ -349,6 +356,7 @@ public class WebhookProcessorLoopRuntime {
 
     private func runLoop(eventWriter: ?GcmPluginStdioWriter, generation: Int64): Unit {
         while (!this.stopRequested.load() && !Thread.currentThread.hasPendingCancellation) {
+            let ticket = this.queue.sharedHostSender().map({ sender => (sender.flow, sender.flow.changeRevision()) })
             this.beforeTickForTest?()
             let ticked = try {
                 this.tick(
@@ -363,8 +371,14 @@ public class WebhookProcessorLoopRuntime {
             if (ticked.sleepMs > 0) {
                 match (this.queue.sharedHostSender()) {
                     case Some(sender) =>
-                        // The persistent predicate also covers stop arriving before the wait begins.
-                        sender.flow.waitForChange(ticked.sleepMs, cancelled: Some<() -> Bool>({ => this.stopRequested.load() }))
+                        // Only a ticket from this exact instance may observe changes made during tick.
+                        // A newly created/replaced sender gets one immediate bootstrap recheck.
+                        if (let Some(before) <- ticket) {
+                            if (refEq(before[0], sender.flow)) {
+                                sender.flow.waitForChange(ticked.sleepMs,
+                                    cancelled: Some<() -> Bool>({ => this.stopRequested.load() }), observedRevision: Some(before[1]))
+                            }
+                        }
                     case None => sleep(Duration.millisecond * ticked.sleepMs)
                 }
             }
