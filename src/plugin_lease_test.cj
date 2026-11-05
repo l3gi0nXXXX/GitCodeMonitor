@@ -4,6 +4,7 @@ import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove}
 import std.posix.link
 import std.sync.AtomicBool
+import std.sync.AtomicInt64
 import std.time.*
 import std.unittest.testmacro.*
 
@@ -472,5 +473,163 @@ public class GitCodeMonitorPluginLeaseTest {
         @Expect(listener.snapshot().serveWorkerDone, true)
         @Expect(listener.snapshot().stopBounded, true)
         try { remove(dir, recursive: true) } catch (_: Exception) { () }
+    }
+}
+
+
+@When[os == "macOS" || os == "Linux"]
+@Test
+public class GcmPluginLeaseAtomicPublicationTests {
+    @TestCase
+    public func f11LeaseU1MissingSourcePreservesPublishedBytes(): Unit {
+        let dir = Directory.createTemp(Path("/tmp"))
+        let target = dir.join("lease.json")
+        let missing = dir.join("missing-source")
+        let original: Array<UInt8> = [0xe4, 0xb8, 0xad, 0xe6, 0x96, 0x87, 0xf0, 0x9f, 0x99, 0x82, 0x00, 0xff]
+        var formal = false; var saved = false; var failed = false
+        var firstError = None<Exception>
+        try {
+            File.writeTo(dir.join("f11-lease.owner"), "gcm-f11-lease-v1\ntestPid:${getProcessId()}\ncase:U1\n".toArray())
+            println("F11-LEASE fixture=${dir.fileName};case=U1")
+            File.writeTo(target, original)
+            try { gcmPluginLeasePublishFileAtomic(missing, target) }
+            catch (_: Exception) { failed = true }
+            @Assert(failed, true)
+            @Assert(exists(target), true)
+            let observed = File.readFrom(target)
+            @Assert(observed.size, original.size)
+            for (index in 0..original.size) { @Assert(observed[index], original[index]) }
+            @Assert(exists(missing), false)
+            formal = true
+        } catch (error: Exception) { firstError = Some(error) }
+        finally {
+            try {
+                File.writeTo(dir.join("before-cleanup.json"),
+                    "{\"formal\":${formal},\"beforeCleanup\":true,\"renameFailed\":${failed},\"targetPresent\":${exists(target)},\"sourcePresent\":${exists(missing)}}".toArray())
+                saved = true
+            } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            if (formal && saved && firstError.isNone()) {
+                try { remove(dir, recursive: true) } catch (error: Exception) { firstError = Some(error) }
+            }
+        }
+        if (let Some(error) <- firstError) { throw error }
+    }
+
+
+    @TestCase
+    public func f11LeaseP1ConcurrentPublicAndCasPublicationNeverDisappears(): Unit {
+        let dir = Directory.createTemp(Path("/tmp")); let path = dir.join("lease.json").toString()
+        var session = "租约🙂"
+        for (_ in 0..256) { session += "中文🙂" }
+        let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, session, getProcessId(), 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+        let released = AtomicBool(false); let settled = AtomicBool(false); let invalid = AtomicBool(false)
+        let samples = AtomicInt64(0)
+        var reader = None<Future<Unit>>; var joined = false
+        var formal = false; var saved = false; var firstError = None<Exception>
+        try {
+            File.writeTo(dir.join("f11-lease.owner"), "gcm-f11-lease-v1\ntestPid:${getProcessId()}\ncase:P1\n".toArray())
+            println("F11-LEASE fixture=${dir.fileName};case=P1")
+            @Assert(writeGcmPluginLease(path, lease).ok, true)
+            let deadline = MonoTime.now() + Duration.second * 5
+            let reading = spawn {
+                try {
+                    while (!released.load()) {
+                        let loaded = readGcmPluginLease(path)
+                        if (!loaded.ok || loaded.lease.sessionId != lease.sessionId || loaded.lease.pid != lease.pid ||
+                            loaded.lease.parentPid != lease.parentPid || loaded.lease.startedAtMs != 1000 ||
+                            loaded.lease.state != "running" || loaded.lease.lastHeartbeatMs < 1000 || loaded.lease.lastHeartbeatMs > 2063) {
+                            invalid.store(true)
+                        }
+                        samples.fetchAdd(1)
+                    }
+                } catch (_: Exception) { invalid.store(true) }
+                finally { settled.store(true) }
+            }
+            reader = Some(reading)
+            while (samples.load() == 0 && MonoTime.now() < deadline) { sleep(Duration.millisecond) }
+            @Assert(samples.load() > 0, true)
+            for (round in 0..64) {
+                @Assert(MonoTime.now() < deadline, true)
+                @Assert(writeGcmPluginLease(path, lease.withHeartbeat(1000 + round)).ok, true)
+                @Assert(writeGcmPluginLeaseHeartbeatIfIdentityMatches(path, lease, 2000 + round).ok, true)
+            }
+            released.store(true)
+            let remaining = deadline - MonoTime.now()
+            @Assert(remaining > Duration.Zero, true)
+            reading.get(remaining); joined = true
+            @Assert(settled.load(), true)
+            @Assert(invalid.load(), false)
+            @Assert(samples.load() > 0, true)
+            @Assert(readGcmPluginLease(path).lease.lastHeartbeatMs, 2063)
+            formal = true
+        } catch (error: Exception) { firstError = Some(error) }
+        finally {
+            let cleanupDeadline = MonoTime.now() + Duration.second * 2
+            try {
+                File.writeTo(dir.join("before-fallback.json"),
+                    "{\"formal\":${formal},\"beforeFallback\":true,\"samples\":${samples.load()},\"invalidSnapshot\":${invalid.load()},\"readerJoined\":${joined},\"readerSettled\":${settled.load()}}".toArray())
+                saved = true
+            } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            finally {
+                released.store(true)
+                if (let Some(reading) <- reader) {
+                    if (!joined) {
+                        try {
+                            let remaining = cleanupDeadline - MonoTime.now()
+                            if (remaining <= Duration.Zero) { throw Exception("f11_lease_reader_cleanup_pending") }
+                            reading.get(remaining); joined = true
+                        } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+                    }
+                }
+            }
+            if ((!joined || !settled.load() || MonoTime.now() > cleanupDeadline) && firstError.isNone()) {
+                firstError = Some(Exception("f11_lease_reader_cleanup_pending"))
+            }
+            if (formal && saved && joined && settled.load() && firstError.isNone()) {
+                try { remove(dir, recursive: true) } catch (error: Exception) { firstError = Some(error) }
+            }
+        }
+        if (let Some(error) <- firstError) { throw error }
+    }
+
+    @TestCase
+    public func f11LeaseN1Utf8MalformedAndIdentityFenceStayStrict(): Unit {
+        let dir = Directory.createTemp(Path("/tmp")); let target = dir.join("lease.json"); let path = target.toString()
+        var formal = false; var saved = false; var firstError = None<Exception>
+        try {
+            File.writeTo(dir.join("f11-lease.owner"), "gcm-f11-lease-v1\ntestPid:${getProcessId()}\ncase:N1\n".toArray())
+            println("F11-LEASE fixture=${dir.fileName};case=N1")
+            let invalidBytes: Array<UInt8> = [0xff, 0xfe, 0x00]
+            File.writeTo(target, invalidBytes)
+            let invalid = readGcmPluginLease(path)
+            @Assert(invalid.ok, false); @Assert(invalid.status, "lease_read_failed")
+            File.writeTo(target, "{malformed中文🙂".toArray())
+            let malformed = readGcmPluginLease(path)
+            @Assert(malformed.ok, false); @Assert(malformed.status, "lease_read_failed")
+            var session = "租约🙂"
+            for (_ in 0..256) { session += "中文🙂" }
+            let lease = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, session, getProcessId(), 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+            @Assert(writeGcmPluginLease(path, lease).ok, true)
+            let loaded = readGcmPluginLease(path)
+            @Assert(loaded.ok, true); @Assert(loaded.lease.sessionId, session)
+            let original = File.readFrom(target)
+            let wrong = GcmPluginLease(GCM_SERVICE_PLUGIN_ID, "wrong-generation", getProcessId(), 202, "127.0.0.1", 0, 1000, 1000, "running", "")
+            let rejected = writeGcmPluginLeaseHeartbeatIfIdentityMatches(path, wrong, 2000)
+            @Assert(rejected.ok, false); @Assert(rejected.status, "lease_identity_mismatch")
+            let observed = File.readFrom(target)
+            @Assert(observed.size, original.size)
+            for (index in 0..original.size) { @Assert(observed[index], original[index]) }
+            formal = true
+        } catch (error: Exception) { firstError = Some(error) }
+        finally {
+            try {
+                File.writeTo(dir.join("before-cleanup.json"), "{\"formal\":${formal},\"beforeCleanup\":true}".toArray())
+                saved = true
+            } catch (error: Exception) { if (firstError.isNone()) { firstError = Some(error) } }
+            if (formal && saved && firstError.isNone()) {
+                try { remove(dir, recursive: true) } catch (error: Exception) { firstError = Some(error) }
+            }
+        }
+        if (let Some(error) <- firstError) { throw error }
     }
 }

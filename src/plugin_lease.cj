@@ -4,6 +4,7 @@ import std.convert.Parsable
 import std.env.getProcessId
 import std.fs.{Directory, File, Path, exists, remove, rename}
 import std.posix.link
+import std.posix.rename as posixLeaseRename
 import std.sync.*
 import std.time.*
 import stdx.encoding.json.{JsonInt, JsonObject, JsonString, JsonValue}
@@ -346,6 +347,19 @@ private func writeGcmPluginLeaseWithStaleReclaimHook(
     }
 }
 
+// Publish within the existing mutation claim; callers own temporary-file cleanup.
+@When[os == "macOS" || os == "Linux"]
+func gcmPluginLeasePublishFileAtomic(temporary: Path, target: Path): Unit {
+    if (posixLeaseRename(temporary.toString(), target.toString()) != 0) {
+        throw Exception("lease_atomic_replace_failed")
+    }
+}
+
+@When[os != "macOS" && os != "Linux"]
+func gcmPluginLeasePublishFileAtomic(temporary: Path, target: Path): Unit {
+    rename(temporary, to: target, overwrite: true)
+}
+
 private func writeGcmPluginLeaseUnlocked(path: String, lease: GcmPluginLease, sequence!: Int64 = 0): GcmPluginLeaseIoResult {
     if (path.trimAscii().isEmpty()) {
         return GcmPluginLeaseIoResult(false, "missing_lease_path")
@@ -358,7 +372,7 @@ private func writeGcmPluginLeaseUnlocked(path: String, lease: GcmPluginLease, se
         let temporary = Path(path + ".tmp-${getProcessId()}-${suffix}")
         try {
             File.writeTo(temporary, gcmPluginLeaseToJson(lease).toJsonString().toArray())
-            rename(temporary, to: leasePath, overwrite: true)
+            gcmPluginLeasePublishFileAtomic(temporary, leasePath)
         } finally {
             if (exists(temporary)) { try { remove(temporary) } catch (_: Exception) { () } }
         }
@@ -386,7 +400,7 @@ private func writeGcmPluginLeaseIfIdentityMatchesUnlocked(
         if (!gcmPluginLeaseIdentityMatches(current.lease, expected)) {
             return GcmPluginLeaseIoResult(false, "lease_identity_mismatch", lease: current.lease)
         }
-        rename(temporary, to: leasePath, overwrite: true)
+        gcmPluginLeasePublishFileAtomic(temporary, leasePath)
         GcmPluginLeaseIoResult(true, "ok", lease: replacement)
     } catch (e: Exception) {
         GcmPluginLeaseIoResult(false, "lease_write_failed", lease: replacement, diagnostic: redactServicePayload(e.message).rawHash)
